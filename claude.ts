@@ -10,18 +10,18 @@ import {
   failover,
   listAccounts,
   notify,
-  onAccountsChanged,
   readLogin,
   refreshProbes,
   routeModel,
   signedIn,
   validName,
 } from "./accounts.mjs"
-import { readState } from "./store.mjs"
+import { readState, STATE_PATH } from "./store.mjs"
 
 const PROVIDER = "claude-agent"
 const LOGIN_TIMEOUT_MS = 10 * 60_000
 const LOGIN_URL_TIMEOUT_MS = 30_000
+const WATCH_MS = 3_000
 
 /** @returns `activity` to call when a turn starts, and `dispose` */
 export async function setupClaude(ctx: any, log: (msg: string) => void) {
@@ -29,6 +29,7 @@ export async function setupClaude(ctx: any, log: (msg: string) => void) {
   // a sign-in and the reload that registers its models, routing to it would fail as "model unavailable".
   let registered = new Set<string>()
   const usable = (id: string) => registered.has(id)
+  let offered = "" // the model list the last registration was made from
 
   // An account that has never been asked for its models has none to register. On a first start, wait for the
   // answer (a few seconds) so the first request is routed like every later one. Afterwards the stored answer
@@ -39,9 +40,11 @@ export async function setupClaude(ctx: any, log: (msg: string) => void) {
 
   const models = await ctx.model.transform((editor: any) => {
     registered = new Set()
+    const wanted = claudeModels()
+    offered = JSON.stringify(wanted)
     const existing = editor.list(PROVIDER)
     if (!existing.length) return // Claude Agent is not connected
-    for (const model of claudeModels()) {
+    for (const model of wanted) {
       const own = editor.get(PROVIDER, model.id)
       if (own && !model.account) {
         // OpenCode's own model for this family: requests to it are routed, so only the name changes.
@@ -93,15 +96,33 @@ export async function setupClaude(ctx: any, log: (msg: string) => void) {
     })
   })
 
-  const reload = () => void ctx.model.reload().catch((e: unknown) => log(`could not reload the Claude models: ${e}`))
-  const offChanged = onAccountsChanged(reload)
+  // OpenCode runs one instance of this plugin per project folder, and other OpenCode servers share the state
+  // file. An account that signs in is noticed by one of them only, so no instance waits to be told: each looks
+  // at the state file and registers again when the models it should offer are not the ones it registered.
+  let seen = 0
+  let reloading = false
+  const watch = setInterval(() => {
+    let written = 0
+    try {
+      written = statSync(STATE_PATH).mtimeMs
+    } catch {}
+    if (written === seen || reloading) return
+    seen = written
+    if (JSON.stringify(claudeModels()) === offered) return
+    reloading = true
+    void ctx.model
+      .reload()
+      .catch((e: unknown) => log(`could not reload the Claude models: ${e}`))
+      .finally(() => (reloading = false))
+  }, WATCH_MS)
+  watch.unref?.()
   const probe = () => void refreshProbes({ log }).catch((e: unknown) => log(`could not check the Claude accounts: ${e}`))
   probe()
 
   return {
     activity: probe,
     dispose() {
-      offChanged()
+      clearInterval(watch)
       for (const registration of [models, resolve, retry, command]) void registration.dispose()
     },
   }

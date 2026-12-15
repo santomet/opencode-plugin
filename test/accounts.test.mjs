@@ -12,7 +12,7 @@ process.env.XDG_CACHE_HOME = join(home, ".cache")
 after(() => rmSync(home, { recursive: true, force: true }))
 
 const { readState, writeCache, writeState } = await import("../store.mjs")
-const { claudeModels, failover, latestPerFamily, listAccounts, onAccountsChanged, refreshProbes, routeModel } = await import("../accounts.mjs")
+const { claudeModels, failover, latestPerFamily, listAccounts, refreshProbes, routeModel } = await import("../accounts.mjs")
 const { constrained, describe } = await import("../poller.mjs")
 
 const MIN = 60_000
@@ -23,6 +23,7 @@ const NOW = Date.now()
 const model = (modelID, name) => ({ modelID, name, efforts: ["medium", "high"] })
 const BASIC = { opus: model("opus", "Opus 5.5"), sonnet: model("sonnet", "Sonnet 5.5") }
 const WITH_MYTHOS = { ...BASIC, mythos: model("claude-mythos-5-2", "Mythos 5.2") }
+const WITH_FABLE = { ...BASIC, fable: model("fable", "Fable 5.2") }
 
 /** Creates the login folder of an account, the way `claude auth login` leaves it. */
 function login(name, { expired = false } = {}) {
@@ -203,6 +204,22 @@ test("a limit on one family leaves the account's other families in use", () => {
   assert.equal(routeModel(newChat(), "opus", NOW + 2 * HOUR), "opus@work")
 })
 
+test("a family the seat cannot pay for is set aside without locking the account out", () => {
+  // Seen on a standard seat: Claude Code offers Fable, but the seat pays for it with usage credits. Out of
+  // credits, the request fails as a limit that resets weeks later. The account's plan is untouched, so its
+  // other families must stay in use, and Fable must go to the accounts that do include it.
+  accounts({ home: WITH_FABLE, work: WITH_FABLE })
+  usage({ home: 0, work: 30 })
+  const id = newChat()
+  assert.equal(routeModel(id, "fable", NOW), "fable@home")
+  const error = quota("You're out of usage credits. Switch to another model to continue. Resets at 1/1/2027, 1:00:00 AM GMT+1.", 16 * DAY)
+  assert.equal(failover(id, "fable@home", error, NOW), true)
+  assert.equal(routeModel(id, "fable", NOW), "fable@work")
+  assert.match(notices().at(-1), /"home" hit its fable limit \(resets in 16d0h\)/)
+  assert.equal(routeModel(newChat(), "fable", NOW + DAY), "fable@work")
+  assert.equal(routeModel(newChat(), "opus", NOW + DAY), "opus@home")
+})
+
 test("a chat's title request does not stop its replies from moving", () => {
   // OpenCode makes the title of a chat with a small model while the reply is being made with the chosen one.
   // Both are routed for the same chat, and the reply must still count as routed when its account runs out.
@@ -282,8 +299,6 @@ test("model lists are read from Claude Code once per account and survive a faile
   login("home")
   login("work")
   login("old", { expired: true })
-  let changes = 0
-  const stop = onAccountsChanged(() => changes++)
   const asked = []
   const probe = async (dir) => {
     asked.push(dir.split("-").at(-1))
@@ -294,7 +309,6 @@ test("model lists are read from Claude Code once per account and survive a faile
   // A signed-out account is not asked: starting Claude Code for it cannot tell anything new.
   assert.deepEqual(asked.sort(), ["home", "work"])
   assert.equal(readState().probes.old.signedIn, false)
-  assert.ok(changes > 0)
   assert.ok(claudeModels().some((m) => m.id === "mythos@work"))
 
   // Nothing is due right after, so calling this on every turn starts no processes.
@@ -307,7 +321,6 @@ test("model lists are read from Claude Code once per account and survive a faile
   }
   assert.equal(await refreshProbes({ force: true, probe: failing }), true)
   assert.ok(claudeModels().some((m) => m.id === "mythos@work"))
-  stop()
 })
 
 test("the usage tool reports each account, and Claude counts as constrained only when every account is", () => {

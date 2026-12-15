@@ -191,13 +191,6 @@ function probeDue(account, probe, now) {
   }
 }
 
-const listeners = new Set()
-/** Calls `fn` whenever the accounts or what they offer changed. @returns a function that stops the calls */
-export function onAccountsChanged(fn) {
-  listeners.add(fn)
-  return () => listeners.delete(fn)
-}
-
 let probing
 /**
  * Brings the stored model lists up to date. Cheap when nothing is due, so it can be called often.
@@ -217,7 +210,6 @@ export function refreshProbes({ force = false, probe = probeAccount, log = () =>
       const state = readState() // chats are routed while Claude Code runs: never write back an old copy
       change(state.probes)
       writeState(state)
-      for (const fn of listeners) fn()
     }
     if (gone.length) store((probes) => gone.forEach((name) => delete probes[name]))
     await Promise.all(
@@ -309,7 +301,9 @@ function prune(state, now) {
 
 const until = (ms) => {
   const m = Math.max(1, Math.round(ms / MIN))
-  return m < 60 ? `${m}m` : `${Math.floor(m / 60)}h${String(m % 60).padStart(2, "0")}`
+  if (m < 60) return `${m}m`
+  const h = Math.floor(m / 60)
+  return h < 24 ? `${h}h${String(m % 60).padStart(2, "0")}` : `${Math.floor(h / 24)}d${h % 24}h`
 }
 
 // The per-account models each chat was sent to by `routeModel`, as sessionID -> set of model ids. Only these may
@@ -348,8 +342,10 @@ export function routeModel(sessionID, modelID, now = Date.now(), usable) {
 function accountFailure(error, family, now) {
   if (error?.type === "provider.quota") {
     const wait = Number.isFinite(error.retryAfterMs) && error.retryAfterMs > 0 ? error.retryAfterMs : HOUR
-    // A limit that names the family ("seven day opus") leaves the account's other families usable.
-    const own = new RegExp(`\\b${family}\\b`, "i").test(error.message ?? "")
+    // A limit that names the family ("seven day opus") leaves the account's other families usable. So does one
+    // that says to switch to another model: the seat pays for this family with credits, and those ran out
+    // ("You're out of usage credits. Switch to another model to continue.", Fable on a standard seat).
+    const own = new RegExp(`\\b${family}\\b|another model`, "i").test(error.message ?? "")
     return { until: now + wait, family: own ? family : undefined, reason: `hit its ${own ? `${family} ` : ""}limit`, detail: `resets in ${until(wait)}` }
   }
   if (/not logged in/i.test(error?.message ?? ""))
