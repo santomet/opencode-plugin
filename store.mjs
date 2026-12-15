@@ -46,7 +46,8 @@ export const STATE_PATH = join(dirname(CACHE_PATH), "claude.json")
 /**
  * Shape: {
  *   probes:   { [account]: { at, signedIn, families: { [family]: { modelID, name, efforts, context? } } } },
- *   sessions: { [sessionID]: { account, at } },          which account a chat is on
+ *   sessions: { [sessionID]: { account, at, families?: { [family]: account } } }, which account a chat is on,
+ *             and which other account serves a family that the chat's own cannot
  *   limited:  { [account or "account/family"]: { until, reason } }, what the automatic choice must skip for now
  *   notices:  [{ id, at, text, variant }]                shown as toasts by the sidebar
  * }

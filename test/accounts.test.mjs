@@ -39,7 +39,7 @@ function accounts(families) {
   const probes = {}
   for (const [name, offered] of Object.entries(families)) {
     login(name)
-    probes[name] = { at: Date.now() + MIN, signedIn: true, families: offered }
+    probes[name] = { at: Date.now(), signedIn: true, families: offered }
   }
   writeState({ ...readState(), probes })
 }
@@ -218,6 +218,81 @@ test("a family the seat cannot pay for is set aside without locking the account 
   assert.match(notices().at(-1), /"home" hit its fable limit \(resets in 16d0h\)/)
   assert.equal(routeModel(newChat(), "fable", NOW + DAY), "fable@work")
   assert.equal(routeModel(newChat(), "opus", NOW + DAY), "opus@home")
+})
+
+test("one request for a model only another account has does not move the chat", () => {
+  // A chat on "home" asks Mythos one question, which only "work" has. If that moved the chat, its next Opus
+  // request would start on "work" without the prompt cache the chat has built on "home".
+  accounts({ home: BASIC, work: WITH_MYTHOS })
+  usage({ home: 10, work: 50 })
+  const id = newChat()
+  assert.equal(routeModel(id, "opus", NOW), "opus@home")
+  assert.equal(routeModel(id, "mythos", NOW), "mythos@work")
+  assert.equal(routeModel(id, "opus", NOW), "opus@home")
+  assert.equal(readState().sessions[id].account, "home")
+})
+
+test("a family at its limit on the chat's account goes to one other account, and stays there", () => {
+  // The chat keeps its account for everything else. The family that cannot run there must not be placed anew
+  // on every request: with three accounts it would hop between the other two as their usage moves, and lose
+  // its prompt cache each time.
+  accounts({ home: BASIC, work: BASIC, spare: BASIC })
+  usage({ home: 10, work: 30, spare: 40 })
+  const id = newChat()
+  assert.equal(routeModel(id, "opus", NOW), "opus@home")
+  assert.equal(failover(id, "opus@home", quota("You've hit your limit for seven day opus"), NOW), true)
+  assert.equal(routeModel(id, "opus", NOW), "opus@work")
+  usage({ home: 10, work: 60, spare: 40 })
+  assert.equal(routeModel(id, "opus", NOW + MIN), "opus@work")
+  assert.equal(routeModel(id, "sonnet", NOW + MIN), "sonnet@home")
+
+  // That other account running out as a whole moves the family on, and still not the chat.
+  assert.equal(failover(id, "opus@work", quota(), NOW + MIN), true)
+  assert.equal(routeModel(id, "opus", NOW + MIN), "opus@spare")
+  assert.equal(routeModel(id, "sonnet", NOW + MIN), "sonnet@home")
+})
+
+test("a sign-out found while Claude Code was answering is not undone by that answer", async () => {
+  // A request finds the account signed out while a check of its models is running. The check began earlier and
+  // still says "signed in"; if it won, new chats would be sent to the dead account again.
+  accounts({ home: BASIC })
+  const probe = async () => {
+    const state = readState()
+    state.probes.home = { ...state.probes.home, signedIn: false, at: Date.now() + 1 }
+    writeState(state)
+    return { signedIn: true, families: BASIC }
+  }
+  await refreshProbes({ force: true, probe })
+  assert.equal(readState().probes.home.signedIn, false)
+})
+
+test("a sign-in that finishes while a check is failing is asked about again", async () => {
+  // Dated by its end, the failed check would look newer than the login and hide it until the next retry.
+  const dir = login("home")
+  writeState({ ...readState(), probes: { home: { at: Date.now() - HOUR, signedIn: false, families: {}, error: "old" } } })
+  const failing = async () => {
+    await new Promise((done) => setTimeout(done, 20))
+    const now = new Date()
+    utimesSync(join(dir, ".credentials.json"), now, now) // the sign-in finishes here
+    await new Promise((done) => setTimeout(done, 20))
+    throw new Error("Claude Code did not answer in time")
+  }
+  await refreshProbes({ probe: failing })
+  const asked = []
+  await refreshProbes({ probe: async (d) => (asked.push(d), { signedIn: true, families: BASIC }) })
+  assert.deepEqual(asked, [dir])
+  assert.equal(readState().probes.home.signedIn, true)
+})
+
+test("with every account set aside after a limit, Claude is reported as constrained", () => {
+  // The last usage reading can be low or old. Saying nothing would send the next delegation into the failure.
+  accounts({ home: BASIC, work: BASIC })
+  usage({ home: 10, work: 20 })
+  const until = NOW + HOUR
+  writeState({ ...readState(), limited: { home: { until, reason: "hit its limit" }, work: { until, reason: "hit its limit" } } })
+  assert.deepEqual(constrained(80, NOW), ["Claude (claude-agent): every account is at its limit"])
+  // The MultimodelCooperation skill reads the percentage from the line that names the provider.
+  assert.match(describe(NOW).split("\n").find((line) => line.includes('"claude-agent"')), /100% used/)
 })
 
 test("a chat's title request does not stop its replies from moving", () => {

@@ -7,7 +7,7 @@
 // else. OpenCode's system prompt and tools are left out, agy uses its own tools, and it keeps the conversation
 // itself; OpenCode shows it. A chat stays on one account, because agy keeps conversations per account.
 
-import { randomBytes, timingSafeEqual } from "node:crypto"
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto"
 import { createServer } from "node:http"
 import { askAgy, listAgyAccounts, MAX_MINUTES, PROMPT_BYTES } from "./agy.mjs"
 import { readAgyState, writeAgyState } from "./store.mjs"
@@ -73,10 +73,16 @@ function textOf(content) {
 const tail = (text, bytes) => (Buffer.byteLength(text) <= bytes ? text : Buffer.from(text).subarray(-bytes).toString().replace(/^\uFFFD+/, ""))
 
 /**
+ * A short value that stands for a stretch of a chat: who spoke in which order, and what the user said. What agy
+ * answered is left out, because OpenCode may not hand an answer back letter for letter.
+ */
+const print = (said) => createHash("sha256").update(JSON.stringify(said.map((m) => (m.role === "user" ? m.text : null)))).digest("hex").slice(0, 16)
+
+/**
  * What a request asks: everything the user said since the last answer, and the turns before it as text.
  * @param {{ role: string, content: unknown }[]} messages as OpenCode sends them, system prompt included
- * @returns {{ prompt: string, history?: string, before: number, total: number }} `before` and `total` count the
- *   chat's messages before the new ones and altogether
+ * @returns {{ prompt: string, history?: string, before: string, after: string }} `before` stands for the chat
+ *   up to the new messages, `after` for the chat once they are answered (see `print`)
  */
 export function turn(messages) {
   const said = (Array.isArray(messages) ? messages : [])
@@ -86,19 +92,19 @@ export function turn(messages) {
   const before = said.findLastIndex((m) => m.role === "assistant") + 1
   const prompt = said.slice(before).map((m) => m.text).filter(Boolean).join("\n\n")
   const earlier = said.slice(0, before).filter((m) => m.text).map((m) => `${m.role === "user" ? "User" : "Assistant"}: ${m.text}`).join("\n\n")
-  const counts = { before, total: said.length }
-  if (!earlier) return { prompt, ...counts }
+  const prints = { before: print(said.slice(0, before)), after: print([...said, { role: "assistant" }]) }
+  if (!earlier) return { prompt, ...prints }
   // Prompt and history go to agy as one argument of limited size. The message comes first, history gets the rest.
   const room = Math.min(HISTORY_BYTES, PROMPT_BYTES - Buffer.byteLength(prompt) - 1000)
-  if (room <= 0) return { prompt, ...counts }
+  if (room <= 0) return { prompt, ...prints }
   return {
     prompt,
     history: `This chat started before you joined it. What was said so far:\n\n${tail(earlier, room)}\n\nThe user's next message:`,
-    ...counts,
+    ...prints,
   }
 }
 
-/** @param seen how many of the chat's messages the conversation holds, the answer just given included */
+/** @param seen what the conversation holds: the chat up to and with the answer just given (see `print`) */
 function remember(sessionID, account, conversation, seen, now) {
   const state = readAgyState()
   for (const [id, chat] of Object.entries(state.chats)) if (now - chat.at > CHAT_TTL_MS) delete state.chats[id]
@@ -174,7 +180,7 @@ export async function startGateway({ ask = askAgy, after = () => {} } = {}) {
   async function answer(res, { request, asked, task, sessionID, primary }) {
     if (task.signal.aborted) return res.destroy() // stopped while an earlier turn of the chat was answered
     // The conversation holds the chat up to its last answer. If the chat has moved on since, with another model
-    // or by undoing turns, it no longer matches, and the turn starts a new one from the chat as it is now.
+    // or by undoing or redoing turns, it no longer matches, and the turn starts a new one from the chat as it is.
     const stored = primary ? readAgyState().chats[sessionID] : undefined
     const chat = stored?.seen === asked.before ? stored : undefined
     const stream = request.stream !== false
@@ -191,15 +197,18 @@ export async function startGateway({ ask = askAgy, after = () => {} } = {}) {
         prompt: asked.prompt,
         history: asked.history,
         conversation: chat && { account: chat.account, id: chat.conversation },
-        // What agy does is shown the way a model's thinking is; what it says is the answer.
-        onStep: (text) => send({ reasoning_content: `${text}\n` }),
-        onText: (text) => {
-          wrote = true
-          send({ content: text })
-        },
+        // What agy does is shown the way a model's thinking is; what it says is the answer. A client that wants
+        // the answer in one piece is shown nothing on the way, so there is nothing to hand on.
+        ...(stream && {
+          onStep: (text) => send({ reasoning_content: `${text}\n` }),
+          onText: (text) => {
+            wrote = true
+            send({ content: text })
+          },
+        }),
       })
       // The conversation now holds every message of the request and the answer to them.
-      if (primary && result.conversation) remember(sessionID, result.account, result.conversation, asked.total + 1, Date.now())
+      if (primary && result.conversation) remember(sessionID, result.account, result.conversation, asked.after, Date.now())
       if (!stream) {
         res.writeHead(200, { "content-type": "application/json" })
         const message = { role: "assistant", content: result.text }

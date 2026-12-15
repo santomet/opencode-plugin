@@ -428,7 +428,8 @@ async function runTask(run, dir, { prompt, model, write, cwd, minutes, ms, signa
         event = JSON.parse(line)
       } catch {
         // Not an event: agy's own text. Without a login it prints a sign-in address and waits for a browser.
-        if (SIGNED_OUT.test(line)) {
+        // That comes first of all. Once agy is at work, a line like it is something a command printed.
+        if (!worked && !spoke && !result && SIGNED_OUT.test(line)) {
           signedOut = true
           return "stop"
         }

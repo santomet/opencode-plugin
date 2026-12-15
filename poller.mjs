@@ -249,6 +249,18 @@ function entryText(p, now) {
   return bits.join("; ")
 }
 
+/**
+ * Whether every signed-in account is set aside after a limit error: then no account can take a request, whatever
+ * the last usage reading says.
+ * @param {"account" | "agy"} kind which definitions these are: Claude accounts or agy accounts
+ */
+function allLimited(accounts, kind, { probes, limited }, now) {
+  const signedIn = accounts.filter(([, def]) => probes[def[kind]]?.signedIn !== false)
+  return signedIn.length > 0 && signedIn.every(([, def]) => limited[def[kind]]?.until > now)
+}
+// The MultimodelCooperation skill reads "(\d+)% used" from a provider's line, so the limit is said as a number too.
+const ALL_LIMITED = "Every account is at its limit: 100% used until one resets"
+
 const worstRow = (p, now) =>
   (p?.rows ?? []).filter((r) => !hasReset(r, now)).reduce((a, r) => (r.used > (a?.used ?? -1) ? r : a), undefined)
 
@@ -278,9 +290,11 @@ function describeAccounts(accounts, cached, now) {
     `- Claude (provider id "claude-agent"): ${accounts.length} accounts. A plain model id such as claude-agent/opus ` +
     `runs on the account with the most headroom and moves on when that account runs out; ` +
     `claude-agent/<model>@<account> stays on one account. ` +
-    (best
-      ? `Most headroom: account "${best.account}", ${best.entry.rows.map((r) => rowText(r, now)).join(", ")}`
-      : "No account has usage data yet") +
+    (allLimited(accounts, "account", { probes, limited }, now)
+      ? ALL_LIMITED
+      : best
+        ? `Most headroom: account "${best.account}", ${best.entry.rows.map((r) => rowText(r, now)).join(", ")}`
+        : "No account has usage data yet") +
     (premium ? "; premium seat available" : "")
   const lines = accounts.map(([id, def]) => {
     const probe = probes[def.account]
@@ -320,9 +334,11 @@ function describeAgy(accounts, cached, now) {
     `- Antigravity CLI (the \`agy\` tool, not a model provider): ${accounts.length} account${accounts.length > 1 ? "s" : ""}. ` +
     `The tool runs a task on the account with the most quota left and starts it again on the next one when that ` +
     `account runs out; its \`account\` input keeps a task on one account. ` +
-    (best
-      ? `Most quota left: account "${best.account}", ${best.entry.rows.map((r) => rowText(r, now)).join(", ")}`
-      : "No account has usage data yet")
+    (allLimited(accounts, "agy", { probes, limited }, now)
+      ? ALL_LIMITED
+      : best
+        ? `Most quota left: account "${best.account}", ${best.entry.rows.map((r) => rowText(r, now)).join(", ")}`
+        : "No account has usage data yet")
   const lines = accounts.map(([id, def]) => {
     const models = Object.keys(probes[def.agy]?.models ?? {})
     const bits = [entryText(cached[id], now)]
@@ -361,11 +377,16 @@ export function constrained(threshold = 80, now = Date.now()) {
     if (worst && worst.used >= threshold) out.push(`${def.name} (${id}) ${worst.label} at ${Math.round(worst.used)}%`)
   }
   // Claude is only constrained when its best account is: a plain model id avoids the other accounts by itself.
-  const best = leastUsed(defs.filter(([, def]) => def.account), cached, now)
-  if (best?.worst?.used >= threshold)
+  // Accounts set aside after a limit error are left out of that, so all of them being set aside is said by itself.
+  const claude = defs.filter(([, def]) => def.account)
+  const best = leastUsed(claude, cached, now)
+  if (allLimited(claude, "account", readState(), now)) out.push("Claude (claude-agent): every account is at its limit")
+  else if (best?.worst?.used >= threshold)
     out.push(`Claude (claude-agent) on every account, least used "${best.account}" ${best.worst.label} at ${Math.round(best.worst.used)}%`)
-  // The same holds for the `agy` tool, which chooses its account by itself.
-  const agy = agyBest(defs.filter(([, def]) => def.agy), cached, now)
-  if (agy?.used >= threshold) out.push(`Antigravity CLI (agy tool) on every account, least used "${agy.account}" at ${Math.round(agy.used)}%`)
+  // The same holds for agy, which chooses its account by itself.
+  const agys = defs.filter(([, def]) => def.agy)
+  const agy = agyBest(agys, cached, now)
+  if (allLimited(agys, "agy", readAgyState(), now)) out.push("Antigravity CLI (agy): every account is at its limit")
+  else if (agy?.used >= threshold) out.push(`Antigravity CLI (agy) on every account, least used "${agy.account}" at ${Math.round(agy.used)}%`)
   return out
 }

@@ -337,6 +337,16 @@ test("an account whose login is gone is set aside until it is signed in again", 
   assert.equal(chooseAgy({}), "home")
 })
 
+test("text about signing in that appears once agy is at work is not the account's", async () => {
+  // agy says that it has no login before anything else. Later the same words can come from a command it ran, and
+  // must not stop the task and mark a working account as signed out.
+  accounts({ home: BOTH })
+  const late = { lines: [TOOL, "git: authentication required for https://example.test/repo.git", ...answer("pushed nothing").lines] }
+  const result = await ask({}, agent({ home: late }))
+  assert.equal(result.text, "pushed nothing")
+  assert.equal(readAgyState().probes.home.signedIn, true)
+})
+
 test("a model that only some accounts offer runs only there", async () => {
   accounts({ home: { [LOW]: "Test (Low)" }, work: BOTH })
   usage({ home: 0, work: 90 })
@@ -407,7 +417,14 @@ test("the usage text shows every agy account, and agy counts as constrained only
   assert.deepEqual(constrained(80), [])
 
   usage({ home: 95, work: 85 })
-  assert.deepEqual(constrained(80), ['Antigravity CLI (agy tool) on every account, least used "work" at 85%'])
+  assert.deepEqual(constrained(80), ['Antigravity CLI (agy) on every account, least used "work" at 85%'])
+
+  // Every account set aside after a limit error: no account can take a task, whatever the last reading says.
+  // Saying nothing would send the calling model straight into the failure.
+  usage({ home: 10, work: 20 })
+  writeAgyState({ ...readAgyState(), limited: { home: { until: NOW + HOUR, reason: "hit its limit" }, work: { until: NOW + HOUR, reason: "hit its limit" } } })
+  assert.deepEqual(constrained(80, NOW), ["Antigravity CLI (agy): every account is at its limit"])
+  assert.match(describe(NOW), /Antigravity CLI .*Every account is at its limit: 100% used/)
 })
 
 test("agy usage is read rarely: asking starts agy, and the numbers only move when agy runs", () => {

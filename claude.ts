@@ -167,7 +167,8 @@ export async function claudeLogin(ctx: any, sessionID: string, name: string, log
   let formID: string | undefined
   let codeSent = false
   try {
-    const url = () => /https:\/\/\S+/.exec(output)?.[0]
+    // The address counts once the whitespace after it has arrived: before that it may be half of it.
+    const url = () => /(https:\/\/\S+)\s/.exec(output)?.[1]
     for (const end = Date.now() + LOGIN_URL_TIMEOUT_MS; !url() && !exited && Date.now() < end; ) await sleep(200)
     if (startError) throw new Error(`Could not start Claude Code: ${startError.message}`)
 

@@ -105,20 +105,31 @@ test("a turn is what the user said since the last answer; the turns before it ar
   assert.equal(prompt, "second question\n[image_url left out]\n\nand one more thing")
   assert.match(history, /User: first question\n\nAssistant: first answer\n\nThe user's next message:$/)
   assert.doesNotMatch(history, /OpenCode|tool output/)
-  assert.deepEqual(turn([{ role: "user", content: "hello" }]), { prompt: "hello", before: 0, total: 1 })
-  assert.deepEqual([turn(messages).before, turn(messages).total], [2, 4])
+  assert.equal(turn([{ role: "user", content: "hello" }]).prompt, "hello")
+  assert.equal(turn([{ role: "user", content: "hello" }]).history, undefined)
+})
+
+test("a chat is recognised by what the user said in it, turn by turn", () => {
+  // `after` of one turn has to be `before` of the next, or no chat would ever continue its conversation. What
+  // the answer says is not part of it: OpenCode may hand an answer back with other spacing than agy wrote it.
+  const first = [{ role: "user", content: "hello" }]
+  const second = [...first, { role: "assistant", content: " whatever was answered\n" }, { role: "user", content: "more" }]
+  assert.equal(turn(second).before, turn(first).after)
+  // The same number of messages with another question in it is another chat: a turn was undone and asked anew.
+  const redone = [{ role: "user", content: "hello, differently" }, second[1], second[2]]
+  assert.notEqual(turn(redone).before, turn(first).after)
+  assert.notEqual(turn(second).after, turn(second).before)
 })
 
 test("an answer that is empty still ends the turn before it", () => {
   // A turn that failed leaves an answer without text. Skipping it would hand "append X" to agy a second time,
   // as part of the next message.
-  const { prompt, before } = turn([
+  const { prompt } = turn([
     { role: "user", content: "append X to the log" },
     { role: "assistant", content: "" },
     { role: "user", content: "check it" },
   ])
   assert.equal(prompt, "check it")
-  assert.equal(before, 2)
 })
 
 test("history is cut to what fits next to the message, oldest first and never mid-character", () => {
@@ -159,7 +170,8 @@ test("the next turn of a chat continues its agy conversation, on the account tha
   accounts({ home: MODELS, work: MODELS })
   const { post, tasks } = await gateway(t, async () => ({ account: "work", text: "ok", notes: [], conversation: "conv-7" }))
   await (await post()).text()
-  assert.deepEqual({ ...readAgyState().chats.ses_test, at: 0 }, { account: "work", conversation: "conv-7", seen: 2, at: 0 })
+  const { seen, ...chat } = readAgyState().chats.ses_test
+  assert.deepEqual({ ...chat, at: 0 }, { account: "work", conversation: "conv-7", at: 0 })
   await (await post({ messages: [{ role: "user", content: "hello" }, { role: "assistant", content: "ok" }, { role: "user", content: "and now?" }] })).text()
   assert.deepEqual(tasks[1].conversation, { account: "work", id: "conv-7" })
   assert.equal(tasks[1].prompt, "and now?")
@@ -193,6 +205,33 @@ test("a chat that went on without agy starts a new conversation from the chat as
   // Undone turns: the chat is shorter than what the conversation holds.
   await (await post()).text()
   assert.equal(tasks[3].conversation, undefined)
+})
+
+test("a turn that was undone and asked again elsewhere is noticed, though the chat is as long as before", async (t) => {
+  // Two turns with agy, the second undone and put to another model in other words, then back to agy. The chat
+  // has as many messages as agy's conversation, but the conversation holds a turn the chat no longer has.
+  accounts({ home: MODELS })
+  const { post, tasks } = await gateway(t, async () => ({ account: "home", text: "ok", notes: [], conversation: "conv-1" }))
+  const one = [{ role: "user", content: "hello" }, { role: "assistant", content: "ok" }]
+  await (await post({ messages: [one[0]] })).text()
+  await (await post({ messages: [...one, { role: "user", content: "do A" }] })).text()
+  const redone = [...one, { role: "user", content: "do B instead" }, { role: "assistant", content: "another model did B" }, { role: "user", content: "go on" }]
+  await (await post({ messages: redone })).text()
+  assert.equal(tasks[1].conversation?.id, "conv-1")
+  assert.equal(tasks[2].conversation, undefined)
+  assert.match(tasks[2].history, /another model did B/)
+})
+
+test("a client that takes the answer in one piece has been shown nothing, so the turn may still move on", async (t) => {
+  // askAgy does not start a turn again on another account once part of the answer was handed on. Without
+  // streaming nothing is handed on, and it must not look as if it had been.
+  accounts({ home: MODELS })
+  const { post, tasks } = await gateway(t, async () => ({ account: "home", text: "whole answer", notes: [] }))
+  const response = await post({ stream: false })
+  assert.equal((await response.json()).choices[0].message.content, "whole answer")
+  assert.equal(tasks[0].onText, undefined)
+  await (await post()).text()
+  assert.equal(typeof tasks[1].onText, "function")
 })
 
 test("turns of one chat are answered one after the other", async (t) => {

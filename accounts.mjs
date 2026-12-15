@@ -115,6 +115,7 @@ export function probeAccount(dir) {
       ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--strict-mcp-config", "--no-session-persistence", "--disable-slash-commands"],
       { env: { ...process.env, CLAUDE_CONFIG_DIR: dir }, stdio: ["pipe", "pipe", "ignore"] },
     )
+    child.stdout.setEncoding("utf8") // as text: a character split over two chunks must not be decoded in halves
     const pending = new Map()
     let buffer = ""
     let count = 0
@@ -214,18 +215,26 @@ export function refreshProbes({ force = false, probe = probeAccount, log = () =>
     if (gone.length) store((probes) => gone.forEach((name) => delete probes[name]))
     await Promise.all(
       due.map(async (account) => {
+        // Dated by its start, also when it fails: a sign-in that finished meanwhile is newer and is asked about next.
+        const started = Date.now()
         let result
-        if (!signedIn(readLogin(account.dir), now)) result = { at: now, signedIn: false, families: {} }
+        let failure
+        if (!signedIn(readLogin(account.dir), now)) result = { at: started, signedIn: false, families: {} }
         else {
           try {
-            result = { at: Date.now(), ...(await probe(account.dir)) }
+            result = { at: started, ...(await probe(account.dir)) }
           } catch (e) {
-            // Keep what was known: one failed start of Claude Code must not remove an account's models.
-            log(`could not read the models of account ${account.name}: ${e?.message ?? e}`)
-            result = { signedIn: false, families: {}, ...before[account.name], at: Date.now(), error: String(e?.message ?? e) }
+            failure = String(e?.message ?? e)
+            log(`could not read the models of account ${account.name}: ${failure}`)
           }
         }
-        store((probes) => (probes[account.name] = result))
+        store((probes) => {
+          const stored = probes[account.name]
+          // A request may have found the account signed out while Claude Code was answering. That is the newer fact.
+          if (stored?.at > started) return
+          // Keep what was known: one failed start of Claude Code must not remove an account's models.
+          probes[account.name] = failure ? { signedIn: false, families: {}, ...stored, at: started, error: failure } : result
+        })
       }),
     )
     return true
@@ -277,13 +286,15 @@ function usedPercent(entry, family, now) {
 
 function choose(sessionID, family, state, now, { skipLimited, usable = () => true }) {
   const usage = readCache().providers
+  const chat = state.sessions[sessionID]
+  const sticky = chat?.families?.[family] ?? chat?.account
   let best
   for (const account of listAccounts()) {
     const probe = state.probes[account.name]
     if (!probe?.signedIn || !probe.families?.[family] || !signedIn(readLogin(account.dir), now)) continue
     if (!usable(`${family}@${account.name}`)) continue
     if (skipLimited && limited(state, account.name, family, now)) continue
-    if (state.sessions[sessionID]?.account === account.name) return account.name // a chat stays where it is
+    if (sticky === account.name) return account.name // a chat stays where it is
     const busy = Object.entries(state.sessions).filter(
       ([id, s]) => id !== sessionID && s.account === account.name && now - s.at < BUSY_MS,
     ).length
@@ -291,6 +302,26 @@ function choose(sessionID, family, state, now, { skipLimited, usable = () => tru
     if (!best || score < best.score) best = { name: account.name, score }
   }
   return best?.name
+}
+
+/** Whether an account can be used at all: signed in and not set aside as a whole. */
+function available(state, name, now) {
+  const account = listAccounts().find((a) => a.name === name)
+  return !!account && !!state.probes[name]?.signedIn && signedIn(readLogin(account.dir), now) && !(state.limited[limitKey(name)]?.until > now)
+}
+
+/**
+ * Remembers where a chat's requests for `family` go. A chat has one account. A family that account cannot serve
+ * (only another account has it, or it is at its own limit here) gets an account of its own, and the chat keeps
+ * its account for everything else: moving it would lose the prompt cache of its main model.
+ */
+function place(state, sessionID, family, account, now) {
+  const chat = state.sessions[sessionID]
+  if (!chat || !available(state, chat.account, now)) return void (state.sessions[sessionID] = { account, at: now })
+  const families = { ...chat.families }
+  if (chat.account === account) delete families[family]
+  else families[family] = account
+  state.sessions[sessionID] = { account: chat.account, at: now, ...(Object.keys(families).length ? { families } : {}) }
 }
 
 function prune(state, now) {
@@ -330,7 +361,7 @@ export function routeModel(sessionID, modelID, now = Date.now(), usable) {
     choose(sessionID, modelID, state, now, { skipLimited: true, usable }) ??
     choose(sessionID, modelID, state, now, { skipLimited: false, usable })
   if (!account) return undefined
-  state.sessions[sessionID] = { account, at: now }
+  place(state, sessionID, modelID, account, now)
   prune(state, now)
   writeState(state)
   const id = `${modelID}@${account}`
@@ -372,9 +403,11 @@ export function failover(sessionID, modelID, error, now = Date.now(), usable) {
   // changes, so the account comes back by itself after a new sign-in.
   if (failure.signedOut) state.probes[from] = { families: {}, ...state.probes[from], signedIn: false, at: now }
   else state.limited[limitKey(from, failure.family)] = { until: failure.until, reason: failure.reason }
-  delete state.sessions[sessionID]
+  // A chat whose own account is out as a whole gets a new one. In every other case it keeps its account, and
+  // `place` gives this family another.
+  if (state.sessions[sessionID]?.account === from && !available(state, from, now)) delete state.sessions[sessionID]
   const to = choose(sessionID, family, state, now, { skipLimited: true, usable })
-  if (to) state.sessions[sessionID] = { account: to, at: now }
+  if (to) place(state, sessionID, family, to, now)
   state.notices.push({
     id: `${now}-${sessionID}`,
     at: now,
