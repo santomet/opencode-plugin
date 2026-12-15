@@ -1,6 +1,6 @@
 import { Plugin, usePlugin } from "@opencode/plugin/tui"
 import { createSignal, For, onCleanup, Show } from "solid-js"
-import { readCache, readState } from "./store.mjs"
+import { readAgyState, readCache, readState } from "./store.mjs"
 
 // The sidebar never calls the provider APIs. The server plugin polls (rate-limit aware) and writes a shared
 // cache file; this only re-reads that local file.
@@ -52,8 +52,14 @@ function Panel(props: { sessionID?: string }) {
     )
     return ids.filter((id) => providers[id]).map((id) => ({ ...providers[id], id })) as Entry[]
   }
-  // The Claude account this chat is on, so its entry can be marked.
-  const account = () => (props.sessionID ? readState().sessions[props.sessionID]?.account : undefined)
+  // The account this chat is on, so its entry can be marked: a Claude account, or an agy account when the chat
+  // is with one of agy's models.
+  const account = () => {
+    if (!props.sessionID) return undefined
+    const claude = readState().sessions[props.sessionID]?.account
+    const agy = readAgyState().chats[props.sessionID]?.account
+    return [claude && `claude-agent@${claude}`, agy && `agy@${agy}`].filter(Boolean).join(" ")
+  }
   const [data, setData] = createSignal<Entry[]>(load())
   const [current, setCurrent] = createSignal<string | undefined>(account())
   const timer = setInterval(() => {
@@ -74,7 +80,7 @@ function Panel(props: { sessionID?: string }) {
         {(e) => (
           <box flexDirection="column">
             <text fg={token("muted")}>
-              {e.id === `claude-agent@${current()}` ? "▸ " : ""}
+              {(current() ?? "").split(" ").includes(e.id) ? "▸ " : ""}
               {e.name}
               {status(e) ? ` · ${status(e)}` : ""}
             </text>

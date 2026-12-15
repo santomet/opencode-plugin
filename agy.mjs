@@ -27,6 +27,8 @@ const BUSY_PENALTY = 10 // percent points per running task: parallel tasks sprea
 const KILL_GRACE_MS = 30_000 // agy stops a task by itself at its time limit; this is the wait before it is killed
 export const DEFAULT_MINUTES = 15
 export const MAX_MINUTES = 60
+// The prompt is handed to agy as one argument, and Linux takes at most 128 KiB in one.
+export const PROMPT_BYTES = 120_000
 const TITLE = "agy accounts" // of the toasts
 
 // ---- Accounts on disk -------------------------------------------------------
@@ -354,8 +356,11 @@ export function agyModels() {
 
 const LOGIN_HINT = "The user can sign in with /santometplugin agy login <name>."
 
-/** The account a task starts on, or an error that tells the calling model what it may ask for instead. */
-function firstAccount(model, account, now) {
+/**
+ * The account a task starts on, or an error that tells the calling model what it may ask for instead.
+ * @param {string} [prefer] the account a chat is on: it stays there while that account can be used
+ */
+function firstAccount(model, account, now, prefer) {
   const accounts = listAgyAccounts()
   const { probes } = readAgyState()
   const names = accounts.map((a) => a.name).join(", ")
@@ -368,6 +373,8 @@ function firstAccount(model, account, now) {
     return account
   }
   if (model && !agyModels().includes(model)) throw new Error(unknown)
+  const others = accounts.map((a) => a.name).filter((name) => name !== prefer)
+  if (prefer && chooseAgy({ model, exclude: others }, now)) return prefer
   // With every account at its limit the task runs anyway, so it fails with agy's own limit message.
   const name = chooseAgy({ model }, now) ?? chooseAgy({ model, skipLimited: false }, now)
   if (!name) throw new Error(`No agy account is signed in (accounts: ${names}). ${LOGIN_HINT}`)
@@ -375,17 +382,23 @@ function firstAccount(model, account, now) {
 }
 
 /** A short description of the tool agy is running, for the progress line: "run_command npm test". */
-function step(update) {
-  const first = Object.values(update.tool_info?.parameters ?? {}).find((value) => typeof value === "string")
+function step(update, cwd) {
+  let first = Object.values(update.tool_info?.parameters ?? {}).find((value) => typeof value === "string")
+  if (first?.startsWith(`${cwd}/`)) first = first.slice(cwd.length + 1) // a file in the project, by its path there
   return `${update.tool_name}${first ? ` ${first.replace(/\s+/g, " ").slice(0, 80)}` : ""}`
 }
 
+// agy's answer when asked to continue a conversation it no longer has (they can be cleaned up).
+const NO_CONVERSATION = /conversation .* not found/i
+
 /**
  * Runs one task on one account.
- * @returns {Promise<{ text: string } | { error: string, quota?: boolean, signedOut?: boolean, worked: boolean }>}
- *   `worked` says whether agy used a tool before it failed: from then on it may have changed something
+ * @returns {Promise<{ text: string, conversation?: string } | { error: string, quota?: boolean,
+ *   signedOut?: boolean, lost?: boolean, worked: boolean, spoke: boolean }>} `worked` says whether agy used a
+ *   tool before it failed: from then on it may have changed something. `spoke`: whether it had begun to answer.
+ *   `lost`: the conversation to continue does not exist.
  */
-async function runTask(run, dir, { prompt, model, write, cwd, minutes, ms, signal, onStep }) {
+async function runTask(run, dir, { prompt, model, write, cwd, minutes, ms, signal, onStep, onText, conversation }) {
   const args = [
     // A prompt that starts with "-" would be read as a flag.
     "-p",
@@ -399,9 +412,11 @@ async function runTask(run, dir, { prompt, model, write, cwd, minutes, ms, signa
     `${Math.max(1, Math.ceil(ms / 1000))}s`,
   ]
   if (model) args.push("--model", model)
+  if (conversation) args.push("--conversation", conversation)
   let result
   let signedOut = false
   let worked = false
+  let spoke = false
   const outcome = await run(dir, args, {
     readOnly: !write,
     cwd,
@@ -422,20 +437,28 @@ async function runTask(run, dir, { prompt, model, write, cwd, minutes, ms, signa
       if (event?.event === "result") result = event.result
       else if (event?.event === "step_update" && event.step_update?.step_type === "tool") {
         worked = true
-        if (event.step_update.state === "ACTIVE") onStep?.(step(event.step_update))
+        if (event.step_update.state === "ACTIVE") onStep?.(step(event.step_update, cwd))
+      } else if (event?.event === "step_update" && event.step_update?.step_type === "agent_response" && event.step_update.text_delta) {
+        // The answer as it is written. All pieces together are the `response` of the result.
+        spoke = true
+        onText?.(event.step_update.text_delta)
       }
     },
   })
   // An answer is an answer, whatever else agy logged on the way.
-  if (result?.status === "SUCCESS" && String(result.response ?? "").trim()) return { text: result.response.trim() }
+  if (result?.status === "SUCCESS" && String(result.response ?? "").trim())
+    return { text: result.response.trim(), conversation: result.conversation_id }
+  // agy says so before it does anything. After a tool or a word of the answer, the same text means something else.
+  if (conversation && !worked && !spoke && NO_CONVERSATION.test(result?.error ?? ""))
+    return { error: "no longer has this conversation", lost: true, worked, spoke }
   // Only a task that never started is signed out; later text about signing in is about something else.
-  if (signedOut || (!result && SIGNED_OUT.test(outcome.stderr))) return { error: "is signed out", signedOut: true, worked }
+  if (signedOut || (!result && SIGNED_OUT.test(outcome.stderr))) return { error: "is signed out", signedOut: true, worked, spoke }
   // Before the limit: a task that ran out of time may have logged a limit it recovered from on the way.
-  if (outcome.timedOut || result?.status === "TIMEOUT") return { error: `did not finish within ${minutes} minutes`, worked }
+  if (outcome.timedOut || result?.status === "TIMEOUT") return { error: `did not finish within ${minutes} minutes`, worked, spoke }
   // The limit can be in the result or anywhere in agy's own log lines.
-  if (QUOTA.test(`${result?.error ?? ""}\n${outcome.stderr}`)) return { error: "hit its limit", quota: true, worked }
+  if (QUOTA.test(`${result?.error ?? ""}\n${outcome.stderr}`)) return { error: "hit its limit", quota: true, worked, spoke }
   const said = [result?.error, complaint(outcome.stderr)].filter(Boolean).join(" ")
-  return { error: `failed: ${said || (result ? `status ${result.status}, no answer` : `agy exited with code ${outcome.code}`)}`, worked }
+  return { error: `failed: ${said || (result ? `status ${result.status}, no answer` : `agy exited with code ${outcome.code}`)}`, worked, spoke }
 }
 
 /**
@@ -443,9 +466,15 @@ async function runTask(run, dir, { prompt, model, write, cwd, minutes, ms, signa
  * turns out to be at its limit or signed out, the task is started again on the next one. A task that may edit
  * files is only started again while agy has not used a tool: after that it would repeat what it already did.
  * The time limit covers all attempts together.
+ *
+ * A chat passes `conversation`, the agy conversation its earlier turns are in. agy keeps conversations per
+ * account, so the turn continues it only on that account. Anywhere else, and when agy has lost it, the turn
+ * starts a new conversation that begins with `history`, the earlier turns as text.
  * @param {{ prompt: string, model?: string, account?: string, write?: boolean, cwd: string, minutes?: number,
- *   signal?: AbortSignal, onStep?: (text: string) => void }} task
- * @returns {Promise<{ account: string, text: string, notes: string[] }>} `notes` says which accounts were left
+ *   signal?: AbortSignal, onStep?: (text: string) => void, onText?: (text: string) => void,
+ *   conversation?: { account: string, id: string }, history?: string }} task
+ * @returns {Promise<{ account: string, text: string, notes: string[], conversation?: string }>} `notes` says
+ *   which accounts were left; `conversation` is the agy conversation the turn is in now
  */
 export async function askAgy(task, { run = runAgy, now = () => Date.now() } = {}) {
   const { model, account } = task
@@ -453,16 +482,25 @@ export async function askAgy(task, { run = runAgy, now = () => Date.now() } = {}
   const deadline = now() + minutes * MIN
   const tried = []
   const notes = []
-  let name = firstAccount(model, account, now())
+  let name = firstAccount(model, account, now(), task.conversation?.account)
+  let lost = false
   for (;;) {
+    const conversation = !lost && task.conversation?.account === name ? task.conversation.id : undefined
+    const prompt = conversation || !task.history ? task.prompt : `${task.history}\n\n${task.prompt}`
+    const bytes = Buffer.byteLength(prompt)
+    if (bytes > PROMPT_BYTES) throw new Error(`The message is too long for agy: ${Math.round(bytes / 1000)} kB, and it takes ${PROMPT_BYTES / 1000} kB.`)
     running.set(name, (running.get(name) ?? 0) + 1)
     let outcome
     try {
-      outcome = await runTask(run, agyDir(name), { ...task, minutes, ms: deadline - now() })
+      outcome = await runTask(run, agyDir(name), { ...task, prompt, conversation, minutes, ms: deadline - now() })
     } finally {
       running.set(name, running.get(name) - 1)
     }
-    if ("text" in outcome) return { account: name, text: outcome.text, notes }
+    if ("text" in outcome) return { account: name, text: outcome.text, notes, conversation: outcome.conversation }
+    if (outcome.lost && !lost) {
+      lost = true // the same account again, as a new conversation
+      continue
+    }
     if (!outcome.quota && !outcome.signedOut) throw new Error(`agy on account "${name}" ${outcome.error}`)
 
     // The failure is the account's: set it aside, and move on unless the caller asked for this account.
@@ -478,7 +516,9 @@ export async function askAgy(task, { run = runAgy, now = () => Date.now() } = {}
       ? `${what}.`
       : task.write && outcome.worked
         ? `${what} after it had started working. The task was not started again on another account, because it may already have changed files.`
-        : deadline - now() < MIN
+        : task.onText && outcome.spoke
+          ? `${what} in the middle of its answer.` // what was said is already shown; a second answer would follow it
+          : deadline - now() < MIN
           ? `${what} and the time limit leaves no room to start again.`
           : undefined
     const next = stop ? undefined : chooseAgy({ model, exclude: tried }, now())

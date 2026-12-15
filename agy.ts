@@ -1,9 +1,13 @@
-// Wires the agy accounts (agy.mjs) into OpenCode: the `agy` tool, and signing in from inside OpenCode.
+// Wires the agy accounts (agy.mjs) into OpenCode: the `agy` tool, agy as models in the model list (agychat.mjs),
+// and signing in from inside OpenCode.
 //
-// agy is offered as a tool and not as a model. It runs its own agent with its own tools, which is the use
-// Google's terms allow; a model in OpenCode's picker would make agy a bare model behind OpenCode's agent.
+// Either way agy runs its own agent with its own tools, which is the use Google's terms allow. Its models in
+// the list are therefore unlike the others: OpenCode's tools, system prompt and agents play no part in a chat
+// with them, OpenCode only shows it.
 
+import { Model, Provider } from "@opencode/plugin"
 import { spawn } from "node:child_process"
+import { statSync } from "node:fs"
 import { join } from "node:path"
 import { notify, validName } from "./accounts.mjs"
 import {
@@ -17,8 +21,14 @@ import {
   prepareAgyDir,
   refreshAgyProbes,
 } from "./agy.mjs"
+import { acquireGateway, chatModels } from "./agychat.mjs"
 import { closeForm, openForm } from "./forms.ts"
-import { readAgyState } from "./store.mjs"
+import { AGY_STATE_PATH, readAgyState } from "./store.mjs"
+
+const PROVIDER = "agy"
+const WATCH_MS = 3_000
+const TITLE_CHARS = 60
+const SUMMARY_CHARS = 20_000
 
 const LOGIN_TIMEOUT_MS = 10 * 60_000
 const LOGIN_URL_TIMEOUT_MS = 60_000 // agy can take ten seconds and more to start
@@ -99,12 +109,107 @@ export async function setupAgy(ctx: any, log: (msg: string) => void, usageChange
     })
   })
 
+  // ---- agy in the model list ----
+
+  const gateway = await acquireGateway({ after: usageChanged })
+  const providerID = Provider.ID.make(PROVIDER)
+  let offered = "" // the model list the last registration was made from
+  const provider = await ctx.provider.transform((editor: any) => {
+    const models = chatModels()
+    offered = JSON.stringify(models)
+    if (!models.length) return // no account is signed in
+    editor.add({
+      info: {
+        ...Provider.Info.empty(providerID),
+        name: "Antigravity CLI",
+        activation: "enabled",
+        package: "@opencode/ai/providers/openai-compatible",
+        settings: { baseURL: `http://127.0.0.1:${gateway.port}/v1`, apiKey: gateway.secret },
+      },
+      models: models.map((model: any) => {
+        const base = Model.Info.default(providerID, Model.ID.make(model.id))
+        return {
+          ...base,
+          name: `${model.name} · ${model.account ?? "auto"}`,
+          variants: model.efforts.map((effort: string) => ({ id: effort, settings: {} })),
+          // agy sees text only and keeps its own context, so OpenCode has nothing to count or to compact.
+          capabilities: { ...base.capabilities, input: ["text"] },
+          limit: { ...base.limit, context: 1_000_000 },
+        }
+      }),
+    })
+  })
+
+  // The request itself does not say which chat it is for; the server that answers it needs to know (agychat.mjs).
+  const request = await ctx.session.hook(
+    "http.request",
+    async (event: any) => {
+      event.request.headers.set("x-agy-session", event.sessionID)
+      // Without the chat's own folder the request is refused. Any other folder would be the wrong place to edit.
+      const session = await ctx.session.get({ sessionID: event.sessionID }).catch(() => undefined)
+      if (session?.location?.directory) event.request.headers.set("x-agy-cwd", encodeURIComponent(join(session.location.directory, session.subpath ?? "")))
+      event.request.headers.set("x-agy-kind", String(event.kind))
+      event.request.headers.set("x-agy-agent", String(event.agent ?? ""))
+      event.request.headers.set("x-agy-variant", String(event.model?.variant ?? ""))
+    },
+    { providerID: PROVIDER },
+  )
+  // OpenCode asks the chat's model for a title and, in a long chat, for a summary of it. Each would start agy
+  // and spend quota, so they are made here from the messages.
+  const title = await ctx.session.hook(
+    "title",
+    (event: any) => {
+      event.result = said(event.messages).find((m) => m.role === "user")?.text.split("\n")[0].slice(0, TITLE_CHARS) || "agy"
+    },
+    { providerID: PROVIDER },
+  )
+  const compaction = await ctx.session.hook(
+    "compaction",
+    (event: any) => {
+      const text = said(event.messages).map((m) => `${m.role}: ${m.text}`).join("\n\n")
+      event.result = { summary: `agy holds this chat in a conversation of its own. The last of what was said:\n\n${text.slice(-SUMMARY_CHARS)}` }
+    },
+    { providerID: PROVIDER },
+  )
+
+  // As for the Claude accounts (claude.ts): each plugin instance registers again when the models it should offer
+  // are not the ones it registered, whoever noticed the change.
+  let seen = 0
+  let reloading = false
+  const watch = setInterval(() => {
+    let written = 0
+    try {
+      written = statSync(AGY_STATE_PATH).mtimeMs
+    } catch {}
+    if (written === seen || reloading) return
+    seen = written
+    if (JSON.stringify(chatModels()) === offered) return
+    reloading = true
+    void ctx.provider
+      .reload()
+      .catch((e: unknown) => log(`could not reload the agy models: ${e}`))
+      .finally(() => (reloading = false))
+  }, WATCH_MS)
+  watch.unref?.()
+
   return {
     activity: probe,
     dispose() {
-      void tool.dispose()
+      clearInterval(watch)
+      gateway.release()
+      for (const registration of [tool, provider, request, title, compaction]) void registration.dispose()
     },
   }
+}
+
+/** The user and assistant texts in the messages a hook gets, whichever of OpenCode's message shapes they have. */
+function said(messages: any): { role: string; text: string }[] {
+  const text = (content: any): string =>
+    typeof content === "string" ? content : Array.isArray(content) ? content.map((part) => (typeof part?.text === "string" ? part.text : "")).join("\n") : ""
+  return (Array.isArray(messages) ? messages : [])
+    .filter((m) => m?.role === "user" || m?.role === "assistant")
+    .map((m) => ({ role: m.role, text: text(m.content ?? m.parts ?? m.text).trim() }))
+    .filter((m) => m.text)
 }
 
 const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms))

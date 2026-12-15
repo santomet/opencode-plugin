@@ -1,7 +1,7 @@
 # opencode-plugin
 
 A plugin for [OpenCode](https://opencode.ai) V2 with three features: a usage panel, several Claude accounts,
-and several accounts of Google's Antigravity CLI (`agy`) behind one tool.
+and several accounts of Google's Antigravity CLI (`agy`), as models to chat with and as a tool.
 
 > I expect this plugin to be used by exactly one person: me. Welcome to the "build, don't buy" era.
 
@@ -71,17 +71,20 @@ Limits of this approach:
 
 ## agy accounts
 
-Uses several Google accounts with the Antigravity CLI through one tool, `agy`, that models can call.
+Uses several Google accounts with the Antigravity CLI, in two ways: as models in the model list, and through a
+tool, `agy`, that other models can call.
 
-`agy` is offered as a tool and not as a model in the picker. Google's terms forbid using an Antigravity login in
-another client, or the CLI as a bare model behind another agent, and allow calling the unmodified CLI as a tool
-or subagent. So a call hands a whole task to `agy`, which works on it as an agent of its own with its own tools
-and returns its answer. The plugin never reads a login.
+Either way `agy` runs as an agent of its own, with its own tools. Google's terms forbid using an Antigravity
+login in another client, or the CLI as a bare model behind another agent's loop, and allow wrapping the
+unmodified CLI in another interface or calling it as a tool or subagent. The plugin never reads a login.
 
 An account is a folder named `~/.agy-<name>`. Every folder with a login is found by itself.
 
 - **Sign in** with `/santometplugin agy login <name>`. A form offers Google's sign-in page and takes the code
   the page ends with.
+- **Chat** with a model of the provider "Antigravity CLI": `agy/gemini-4-hydrogen` ("Gemini 4 Hydrogen · auto")
+  picks the account, `agy/gemini-4-hydrogen@home` stays on one. Reasoning efforts are variants, such as
+  `agy/gemini-4-hydrogen#high`.
 - **The tool** takes a `prompt`, and optionally `model`, `account`, `write` and `timeout_minutes`. The answer
   ends with a line that names the account it ran on.
 - **Read-only by default.** `agy` reads files and runs commands, but every file is read-only for it and for
@@ -95,6 +98,21 @@ An account is a folder named `~/.agy-<name>`. Every folder with a login is found
   what the first already did. The time limit covers all attempts together.
 - **Permissions**: the tool asks OpenCode for the action `agy` with the resource `read` or `write`, so a rule can
   ask or deny: `{ "action": "agy", "resource": "write", "effect": "ask" }`. OpenCode allows both by default.
+
+A chat with one of these models is unlike a chat with any other model, because OpenCode only shows it:
+
+- `agy` gets what you write and nothing else. OpenCode's system prompt, tools, skills, MCP servers and
+  permissions play no part; `agy` uses its own tools and its own handling of `AGENTS.md`.
+- What `agy` does shows up as the model's thinking, what it says as the answer. Its file changes are not in
+  OpenCode's list of edits and cannot be undone from OpenCode.
+- `agy` keeps the conversation, one per chat. A chat therefore stays on its account. When that account is at
+  its limit, the next turn starts a new conversation on another account, beginning with the chat so far as text.
+- It can edit files, except with OpenCode's `plan` and `explore` agents, where it runs read-only.
+- Titles and summaries are made by the plugin from the messages, so they cost no quota. Images are left out.
+
+How this works: OpenCode reaches models over HTTP, so the plugin runs a small server on this machine
+(`127.0.0.1`, a random port) that answers each turn by running `agy`. Requests need a key that is made at start
+and that only OpenCode is given.
 
 How the accounts are kept apart: `agy` stores its login in the system keyring, one for all accounts. The plugin
 starts it inside [bubblewrap](https://github.com/containers/bubblewrap) with the account's `.gemini` folder
@@ -123,8 +141,9 @@ Limits of this approach:
 | `command.ts` | The `/santometplugin` command and its menu |
 | `claude.ts` | Claude accounts in OpenCode: models, routing hooks, sign-in |
 | `accounts.mjs` | Claude accounts: discovery, model lists, which account a chat uses |
-| `agy.ts` | agy accounts in OpenCode: the `agy` tool, sign-in |
+| `agy.ts` | agy accounts in OpenCode: the `agy` tool, the models, sign-in |
 | `agy.mjs` | agy accounts: discovery, sandboxed runs, model lists, usage, which account a task uses |
+| `agychat.mjs` | agy as models: the local server that answers a chat turn by running agy |
 | `forms.ts` | Opening a form in a chat so that the terminal UI shows it |
 | `tui.tsx` | Sidebar panel, toasts |
 | `poller.mjs` | When to fetch: scheduling, backoff, text for models |

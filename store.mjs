@@ -76,6 +76,7 @@ export const AGY_STATE_PATH = join(dirname(CACHE_PATH), "agy.json")
  * Shape: {
  *   probes:  { [account]: { at, signedIn, models: { [id]: name }, error? } },
  *   limited: { [account]: { until, reason } },           what the automatic choice must skip for now
+ *   chats:   { [sessionID]: { account, conversation, at } }, the agy conversation a chat continues (agychat.mjs)
  * }
  */
 export function readAgyState() {
@@ -84,7 +85,7 @@ export function readAgyState() {
     s = JSON.parse(readFileSync(AGY_STATE_PATH, "utf8"))
   } catch {}
   const map = (v) => (v && typeof v === "object" && !Array.isArray(v) ? v : {})
-  return { probes: map(s?.probes), limited: map(s?.limited) }
+  return { probes: map(s?.probes), limited: map(s?.limited), chats: map(s?.chats) }
 }
 
 export function writeAgyState(state) {
