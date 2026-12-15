@@ -32,7 +32,10 @@ export default Plugin.define({
             poller.turnEnded(sessionID)
           else poller.touch()
         }
-      } catch {}
+      } catch (e) {
+        // Without the stream, refreshes are no longer tied to turns. Say so instead of degrading silently.
+        if (!abort.signal.aborted) console.log(`[usage-panel] event stream ended, usage will refresh less often: ${e}`)
+      }
     })()
 
     const tool = await ctx.tool.transform((editor) => {

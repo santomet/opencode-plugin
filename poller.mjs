@@ -107,7 +107,8 @@ export function createPoller({ credentials, log = () => {} }) {
     if (!inflight.has(id)) {
       const def = PROVIDERS[id]
       const gap = (mode ?? (isRunning() ? "active" : "idle")) === "active" ? def.activeMs : def.idleMs
-      const minAge = force ? FORCE_MIN_AGE_MS : gap
+      // Forcing may only shorten the gap: for providers whose active gap is already below the floor it changes nothing.
+      const minAge = force ? Math.min(gap, FORCE_MIN_AGE_MS) : gap
       inflight.set(
         id,
         fetchOne(id, minAge).finally(() => inflight.delete(id)),
@@ -197,6 +198,9 @@ const left = (iso, now) => {
   const h = Math.floor(m / 60)
   return h < 24 ? `${h}h` : `${Math.floor(h / 24)}d${h % 24}h`
 }
+// The cache can outlive a window (polling pauses when idle, failed fetches keep the last good rows). Once the
+// reset time has passed, the cached percentage belongs to the previous window and must not be shown as current.
+const hasReset = (row, now) => Date.parse(row.resetsAt) <= now
 
 export function describe(now = Date.now()) {
   const { providers } = readCache()
@@ -208,7 +212,11 @@ export function describe(now = Date.now()) {
       continue
     }
     const rows = (p.rows ?? [])
-      .map((r) => `${r.label} ${Math.round(r.used)}% used${r.resetsAt && left(r.resetsAt, now) ? ` (resets in ${left(r.resetsAt, now)})` : ""}`)
+      .map((r) =>
+        hasReset(r, now)
+          ? `${r.label} window has reset since the last check (was ${Math.round(r.used)}%)`
+          : `${r.label} ${Math.round(r.used)}% used${r.resetsAt && left(r.resetsAt, now) ? ` (resets in ${left(r.resetsAt, now)})` : ""}`,
+      )
       .join(", ")
     const bits = [rows || p.note || "no usage data"]
     if (rows && p.note) bits.push(p.note)
@@ -220,11 +228,13 @@ export function describe(now = Date.now()) {
 }
 
 /** Providers at or above `threshold` percent on any window, for the system-prompt warning. */
-export function constrained(threshold = 80) {
+export function constrained(threshold = 80, now = Date.now()) {
   const { providers } = readCache()
   const out = []
   for (const [id, def] of Object.entries(PROVIDERS)) {
-    const worst = (providers[id]?.rows ?? []).reduce((a, r) => (r.used > (a?.used ?? -1) ? r : a), undefined)
+    const worst = (providers[id]?.rows ?? [])
+      .filter((r) => !hasReset(r, now))
+      .reduce((a, r) => (r.used > (a?.used ?? -1) ? r : a), undefined)
     if (worst && worst.used >= threshold) out.push(`${def.name} (${id}) ${worst.label} at ${Math.round(worst.used)}%`)
   }
   return out

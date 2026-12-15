@@ -40,7 +40,10 @@ const status = (e: Entry) => {
 
 function Panel() {
   const context = usePlugin()
-  const load = () => ORDER.map((id) => readCache().providers[id]).filter(Boolean) as Entry[]
+  const load = () => {
+    const { providers } = readCache() // one read per tick, not one per provider
+    return ORDER.map((id) => providers[id]).filter(Boolean) as Entry[]
+  }
   const [data, setData] = createSignal<Entry[]>(load())
   const timer = setInterval(() => setData(load()), READ_MS)
   onCleanup(() => clearInterval(timer))

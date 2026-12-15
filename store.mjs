@@ -15,7 +15,7 @@ export const CACHE_PATH = join(CACHE, "opencode", "usage-panel", "usage.json")
 export function readCache() {
   try {
     const c = JSON.parse(readFileSync(CACHE_PATH, "utf8"))
-    return c && typeof c.providers === "object" ? c : { providers: {} }
+    return c?.providers && typeof c.providers === "object" ? c : { providers: {} }
   } catch {
     return { providers: {} }
   }
