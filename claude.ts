@@ -1,5 +1,6 @@
 // Wires the Claude accounts (accounts.mjs) into OpenCode: per-account models, the automatic choice of an account for
-// the plain model ids, moving a chat on when its account hits a limit, and signing in from inside OpenCode.
+// the plain model ids, moving a chat on when its account hits a limit, and signing in from inside OpenCode
+// (reached through /santometplugin, command.ts).
 
 import { spawn } from "node:child_process"
 import { mkdirSync, statSync } from "node:fs"
@@ -16,6 +17,7 @@ import {
   signedIn,
   validName,
 } from "./accounts.mjs"
+import { closeForm, openForm } from "./forms.ts"
 import { readState, STATE_PATH } from "./store.mjs"
 
 const PROVIDER = "claude-agent"
@@ -88,14 +90,6 @@ export async function setupClaude(ctx: any, log: (msg: string) => void) {
     { providerID: PROVIDER },
   )
 
-  const command = await ctx.command.transform((editor: any) => {
-    editor.add({
-      name: "claude-login",
-      description: "Sign in to a Claude account: /claude-login <name>. A new name adds an account.",
-      execute: ({ sessionID, prompt }: any) => login(ctx, sessionID, String(prompt?.text ?? "").trim(), log),
-    })
-  })
-
   // OpenCode runs one instance of this plugin per project folder, and other OpenCode servers share the state
   // file. An account that signs in is noticed by one of them only, so no instance waits to be told: each looks
   // at the state file and registers again when the models it should offer are not the ones it registered.
@@ -123,7 +117,7 @@ export async function setupClaude(ctx: any, log: (msg: string) => void) {
     activity: probe,
     dispose() {
       clearInterval(watch)
-      for (const registration of [models, resolve, retry, command]) void registration.dispose()
+      for (const registration of [models, resolve, retry]) void registration.dispose()
     },
   }
 }
@@ -135,10 +129,10 @@ const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms))
  * browser comes back to it. A form shows the sign-in address in case no browser opened, and takes the code the
  * page shows when the browser cannot reach this machine.
  */
-async function login(ctx: any, sessionID: string, name: string, log: (msg: string) => void) {
+export async function claudeLogin(ctx: any, sessionID: string, name: string, log: (msg: string) => void) {
   if (!validName(name)) {
     const known = listAccounts().map((a: { name: string }) => a.name).join(", ") || "none yet"
-    throw new Error(`Usage: /claude-login <account>, with a name of letters, digits, "-" and "_". Accounts: ${known}.`)
+    throw new Error(`Usage: /santometplugin claude login <account>, with a name of letters, digits, "-" and "_". Accounts: ${known}.`)
   }
   const dir = accountDir(name)
   mkdirSync(dir, { recursive: true, mode: 0o700 })
@@ -178,8 +172,7 @@ async function login(ctx: any, sessionID: string, name: string, log: (msg: strin
     if (startError) throw new Error(`Could not start Claude Code: ${startError.message}`)
 
     if (!exited && url()) {
-      const form = await ctx.session.form.create({
-        sessionID,
+      const form = await openForm(ctx, sessionID, {
         title: `Sign in to Claude account "${name}"`,
         fields: [
           {
@@ -215,7 +208,7 @@ async function login(ctx: any, sessionID: string, name: string, log: (msg: strin
     throw e
   } finally {
     child.kill()
-    if (formID) await ctx.session.form.cancel({ sessionID, formID, message: "Sign-in finished" }).catch(() => {})
+    if (formID) await closeForm(ctx, sessionID, formID, "Sign-in finished")
   }
 
   // A check that started before the sign-in finished may still be running, and it would report the old state.

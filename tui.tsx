@@ -8,8 +8,11 @@ import { readCache, readState } from "./store.mjs"
 type Row = { label: string; used: number; resetsAt?: string }
 type Entry = { id: string; name: string; rows?: Row[]; note?: string; fetchedAt?: number; error?: string; nextAllowedAt?: number }
 
-const ORDER = ["ollama-cloud", "openai", "claude-agent", "google"]
+const ORDER = ["ollama-cloud", "openai", "claude-agent", "google", "agy"]
+const PER_ACCOUNT = ["claude-agent", "agy"] // one entry per account, "<id>@<name>"
 const READ_MS = 5_000
+const NOTICE_MS = 1_000 // a form that the plugin opens is shown through a notice, so these are read more often
+const FORM_RETRY_MS = 60_000
 const AGE_SHOW_MS = 2 * 60_000
 const BAR = 10
 
@@ -42,9 +45,10 @@ function Panel(props: { sessionID?: string }) {
   const context = usePlugin()
   const load = () => {
     const { providers } = readCache() // one read per tick, not one per provider
-    // Each Claude account has its own entry, "claude-agent@<name>", in place of the single Claude entry.
+    // Each Claude account has its own entry, "claude-agent@<name>", in place of the single Claude entry. So does
+    // each agy account, "agy@<name>".
     const ids = ORDER.flatMap((id) =>
-      id === "claude-agent" ? Object.keys(providers).filter((key) => key === id || key.startsWith(`${id}@`)).sort() : [id],
+      PER_ACCOUNT.includes(id) ? Object.keys(providers).filter((key) => key === id || key.startsWith(`${id}@`)).sort() : [id],
     )
     return ids.filter((id) => providers[id]).map((id) => ({ ...providers[id], id })) as Entry[]
   }
@@ -105,9 +109,19 @@ export default Plugin.define({
       for (const notice of readState().notices) {
         if (notice.at < started || shown.has(notice.id)) continue
         shown.add(notice.id)
-        context.ui.toast.show({ title: "Claude accounts", message: notice.text, variant: notice.variant, duration: 12_000 })
+        if (notice.form) {
+          // The plugin opened or closed a form in this chat. OpenCode does not tell the terminal UI (forms.ts).
+          const location = context.location ?? context.data.location.default()
+          context.data.session.form.invalidate(notice.form, location)
+          // A reading that failed is tried again on the next tick, while the notice is recent.
+          void Promise.resolve(context.data.session.form.sync(notice.form, location)).catch(() => {
+            if (Date.now() - notice.at < FORM_RETRY_MS) shown.delete(notice.id)
+          })
+          continue
+        }
+        context.ui.toast.show({ title: notice.title ?? "Claude accounts", message: notice.text, variant: notice.variant, duration: 12_000 })
       }
-    }, READ_MS)
+    }, NOTICE_MS)
     return () => {
       clearInterval(notices)
       removeSlot()

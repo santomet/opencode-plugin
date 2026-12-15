@@ -5,6 +5,8 @@ import { readFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import { join } from "node:path"
 import { accountDir, readLogin, signedIn } from "./accounts.mjs"
+import { agyDir, loginWritten } from "./agy.mjs"
+import { readAgyState } from "./store.mjs"
 import { UsageError } from "./usage.mjs"
 
 const DATA = process.env.XDG_DATA_HOME || join(homedir(), ".local", "share")
@@ -103,7 +105,7 @@ async function openaiCredential(ctx) {
  */
 function claudeToken(account) {
   const oauth = readLogin(account ? accountDir(account) : join(homedir(), ".claude"))
-  if (account && !signedIn(oauth)) return { unavailable: `signed out, run /claude-login ${account}` }
+  if (account && !signedIn(oauth)) return { unavailable: `signed out: /santometplugin claude login ${account}` }
   if (!oauth?.accessToken) return undefined
   if (oauth.expiresAt && oauth.expiresAt < Date.now())
     throw new UsageError("token expired (Claude Code refreshes it when used)", { kind: "expired" })
@@ -115,6 +117,13 @@ function claudeToken(account) {
  *   report usage at all, or undefined when not connected
  */
 export async function credentialsFor(ctx, id) {
+  if (id.startsWith("agy@")) {
+    // agy reads its own login (agy.mjs); the fetcher only needs to know which account folder to run it for.
+    const name = id.slice("agy@".length)
+    if (!loginWritten(agyDir(name))) return undefined
+    if (readAgyState().probes[name]?.signedIn === false) return { unavailable: `signed out: /santometplugin agy login ${name}` }
+    return { dir: agyDir(name) }
+  }
   if (id === "claude-agent") return claudeToken()
   if (id.startsWith("claude-agent@")) return claudeToken(id.slice("claude-agent@".length))
   if (id === "google") {

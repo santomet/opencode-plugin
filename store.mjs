@@ -69,6 +69,28 @@ export function writeState(state) {
   writeJSON(STATE_PATH, state)
 }
 
+// agy account state (agy.mjs), in a file of its own so it never overwrites a change to the Claude accounts.
+export const AGY_STATE_PATH = join(dirname(CACHE_PATH), "agy.json")
+
+/**
+ * Shape: {
+ *   probes:  { [account]: { at, signedIn, models: { [id]: name }, error? } },
+ *   limited: { [account]: { until, reason } },           what the automatic choice must skip for now
+ * }
+ */
+export function readAgyState() {
+  let s
+  try {
+    s = JSON.parse(readFileSync(AGY_STATE_PATH, "utf8"))
+  } catch {}
+  const map = (v) => (v && typeof v === "object" && !Array.isArray(v) ? v : {})
+  return { probes: map(s?.probes), limited: map(s?.limited) }
+}
+
+export function writeAgyState(state) {
+  writeJSON(AGY_STATE_PATH, state)
+}
+
 /**
  * Cross-process lock (exclusive-create file) so two OpenCode servers cannot fetch the same provider at once.
  * A lock older than `staleMs` is assumed to belong to a crashed process and is taken over.

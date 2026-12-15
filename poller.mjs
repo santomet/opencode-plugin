@@ -12,7 +12,8 @@
 //   - On any failure the last good numbers are kept (marked stale) instead of being dropped.
 
 import { listAccounts } from "./accounts.mjs"
-import { hasReset, readCache, readState, tryLock, writeCache } from "./store.mjs"
+import { agyUsed, fetchAgyUsage, listAgyAccounts } from "./agy.mjs"
+import { hasReset, readAgyState, readCache, readState, tryLock, writeCache } from "./store.mjs"
 import { fetchAntigravity, fetchClaude, fetchOllama, fetchOpenAI, UsageError } from "./usage.mjs"
 
 const MIN = 60_000
@@ -31,18 +32,23 @@ export const PROVIDERS = {
   google: { name: "Google (Antigravity)", activeMs: 5 * MIN, idleMs: 15 * MIN, fetch: fetchAntigravity },
 }
 
+// agy usage only moves when agy runs, and asking starts agy for some ten seconds. So it is read rarely, and the
+// `agy` tool asks for a fresh reading after each task (index.ts).
+// `lockMs`: asking can take a minute, so another server must not take the fetch over as early as usual.
+const AGY = { activeMs: 30 * MIN, idleMs: 30 * MIN, lockMs: 2 * MIN, fetch: fetchAgyUsage }
+
 /**
  * The providers to poll right now. Each Claude account (accounts.mjs) is polled on its own, as
- * "claude-agent@<name>", in place of the single Claude entry. Without accounts this is `PROVIDERS`.
+ * "claude-agent@<name>", in place of the single Claude entry. Each agy account (agy.mjs) is added as "agy@<name>".
  */
 export function providers() {
   const accounts = listAccounts()
-  if (!accounts.length) return PROVIDERS
   const out = {}
   for (const [id, def] of Object.entries(PROVIDERS)) {
-    if (id !== "claude-agent") out[id] = def
+    if (id !== "claude-agent" || !accounts.length) out[id] = def
     else for (const a of accounts) out[`${id}@${a.name}`] = { ...def, name: `Claude · ${a.name}`, account: a.name }
   }
+  for (const a of listAgyAccounts()) out[`agy@${a.name}`] = { ...AGY, name: `agy · ${a.name}`, agy: a.name }
   return out
 }
 
@@ -85,7 +91,7 @@ export function createPoller({ credentials, log = () => {} }) {
     if (!due(disk)) return disk
 
     // Another OpenCode server may be about to fetch the same provider: only one may, the rest reuse its result.
-    const unlock = tryLock(`fetch-${id}`)
+    const unlock = tryLock(`fetch-${id}`, def.lockMs)
     if (!unlock) return disk
     try {
       disk = readCache().providers[id] ?? {} // re-check under the lock
@@ -291,15 +297,56 @@ function describeAccounts(accounts, cached, now) {
   return [head, ...lines]
 }
 
+/**
+ * The agy account with the most quota left, which is where the `agy` tool starts a task. Accounts that are
+ * signed out, set aside after a limit error, or without usage data are left out.
+ * @param {[string, { agy: string }][]} accounts provider id and definition of each account
+ */
+function agyBest(accounts, cached, now) {
+  const { probes, limited } = readAgyState()
+  let best
+  for (const [id, def] of accounts) {
+    if (!cached[id]?.rows?.length || probes[def.agy]?.signedIn === false || limited[def.agy]?.until > now) continue
+    const used = agyUsed(cached[id], now)
+    if (!best || used < best.used) best = { account: def.agy, entry: cached[id], used }
+  }
+  return best
+}
+
+function describeAgy(accounts, cached, now) {
+  const { probes, limited } = readAgyState()
+  const best = agyBest(accounts, cached, now)
+  const head =
+    `- Antigravity CLI (the \`agy\` tool, not a model provider): ${accounts.length} account${accounts.length > 1 ? "s" : ""}. ` +
+    `The tool runs a task on the account with the most quota left and starts it again on the next one when that ` +
+    `account runs out; its \`account\` input keeps a task on one account. ` +
+    (best
+      ? `Most quota left: account "${best.account}", ${best.entry.rows.map((r) => rowText(r, now)).join(", ")}`
+      : "No account has usage data yet")
+  const lines = accounts.map(([id, def]) => {
+    const models = Object.keys(probes[def.agy]?.models ?? {})
+    const bits = [entryText(cached[id], now)]
+    if (models.length) bits.unshift(`models ${models.join(", ")}`)
+    if (probes[def.agy]?.signedIn === false) bits.push("signed out")
+    const limit = limited[def.agy]
+    if (limit?.until > now) bits.push(`${limit.reason}, skipped for ${left(new Date(limit.until).toISOString(), now)} unless named`)
+    return `  - account "${def.agy}": ${bits.join("; ")}`
+  })
+  return [head, ...lines]
+}
+
 export function describe(now = Date.now()) {
   const { providers: cached } = readCache()
   const defs = Object.entries(providers())
   const accounts = defs.filter(([, def]) => def.account)
+  const agy = defs.filter(([, def]) => def.agy)
   const lines = []
   for (const [id, def] of defs) {
+    if (def.agy) continue
     if (!def.account) lines.push(`- ${def.name} (provider id "${id}"): ${entryText(cached[id], now)}`)
     else if (id === accounts[0][0]) lines.push(...describeAccounts(accounts, cached, now))
   }
+  if (agy.length) lines.push(...describeAgy(agy, cached, now))
   return lines.join("\n")
 }
 
@@ -309,7 +356,7 @@ export function constrained(threshold = 80, now = Date.now()) {
   const defs = Object.entries(providers())
   const out = []
   for (const [id, def] of defs) {
-    if (def.account) continue
+    if (def.account || def.agy) continue
     const worst = worstRow(cached[id], now)
     if (worst && worst.used >= threshold) out.push(`${def.name} (${id}) ${worst.label} at ${Math.round(worst.used)}%`)
   }
@@ -317,5 +364,8 @@ export function constrained(threshold = 80, now = Date.now()) {
   const best = leastUsed(defs.filter(([, def]) => def.account), cached, now)
   if (best?.worst?.used >= threshold)
     out.push(`Claude (claude-agent) on every account, least used "${best.account}" ${best.worst.label} at ${Math.round(best.worst.used)}%`)
+  // The same holds for the `agy` tool, which chooses its account by itself.
+  const agy = agyBest(defs.filter(([, def]) => def.agy), cached, now)
+  if (agy?.used >= threshold) out.push(`Antigravity CLI (agy tool) on every account, least used "${agy.account}" at ${Math.round(agy.used)}%`)
   return out
 }

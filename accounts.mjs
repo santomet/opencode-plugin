@@ -339,7 +339,7 @@ export function routeModel(sessionID, modelID, now = Date.now(), usable) {
 }
 
 /** What a failed request says about its account, or undefined when the failure is not the account's. */
-function accountFailure(error, family, now) {
+function accountFailure(error, family, account, now) {
   if (error?.type === "provider.quota") {
     const wait = Number.isFinite(error.retryAfterMs) && error.retryAfterMs > 0 ? error.retryAfterMs : HOUR
     // A limit that names the family ("seven day opus") leaves the account's other families usable. So does one
@@ -349,7 +349,7 @@ function accountFailure(error, family, now) {
     return { until: now + wait, family: own ? family : undefined, reason: `hit its ${own ? `${family} ` : ""}limit`, detail: `resets in ${until(wait)}` }
   }
   if (/not logged in/i.test(error?.message ?? ""))
-    return { signedOut: true, reason: "is signed out", detail: "sign in again with /claude-login" }
+    return { signedOut: true, reason: "is signed out", detail: `sign in again with /santometplugin claude login ${account}` }
 }
 
 /**
@@ -364,7 +364,7 @@ function accountFailure(error, family, now) {
 export function failover(sessionID, modelID, error, now = Date.now(), usable) {
   if (!routed.get(sessionID)?.has(modelID)) return false
   const [family, from] = modelID.split("@")
-  const failure = accountFailure(error, family, now)
+  const failure = accountFailure(error, family, from, now)
   if (!failure) return false
 
   const state = readState()
@@ -388,10 +388,18 @@ export function failover(sessionID, modelID, error, now = Date.now(), usable) {
   return !!to
 }
 
-/** Adds a message for the sidebar to show as a toast. */
-export function notify(text, variant = "info", now = Date.now()) {
+/** Tells the sidebar that a form was opened or closed in a chat (see forms.ts). */
+export function formChanged(sessionID, now = Date.now()) {
   const state = readState()
-  state.notices.push({ id: `${now}-${state.notices.length}`, at: now, variant, text })
+  state.notices.push({ id: `${now}-form-${state.notices.length}`, at: now, form: sessionID })
+  prune(state, now)
+  writeState(state)
+}
+
+/** Adds a message for the sidebar to show as a toast. `title` defaults to "Claude accounts". */
+export function notify(text, variant = "info", now = Date.now(), title) {
+  const state = readState()
+  state.notices.push({ id: `${now}-${state.notices.length}`, at: now, variant, text, ...(title ? { title } : {}) })
   prune(state, now)
   writeState(state)
 }
