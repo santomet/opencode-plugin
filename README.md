@@ -2,6 +2,11 @@
 
 A plugin for [OpenCode](https://opencode.ai) V2. It currently has one feature, the usage panel.
 
+> I expect this plugin to be used by exactly one person: me. Welcome to the "build, don't buy" era.
+
+It is built around my own accounts, providers and habits, and it will change whenever those do. Read it, fork
+it, take ideas from it, but do not expect it to fit your setup or to stay stable.
+
 ## Usage panel
 
 Shows how much of each subscription's rate limit is used (Ollama Cloud, OpenAI, Claude, Google Antigravity).
