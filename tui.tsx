@@ -1,12 +1,12 @@
 import { Plugin, usePlugin } from "@opencode/plugin/tui"
 import { createSignal, For, onCleanup, Show } from "solid-js"
-import { readCache } from "./store.mjs"
+import { readCache, readState } from "./store.mjs"
 
 // The sidebar never calls the provider APIs. The server plugin polls (rate-limit aware) and writes a shared
 // cache file; this only re-reads that local file.
 
 type Row = { label: string; used: number; resetsAt?: string }
-type Entry = { name: string; rows?: Row[]; note?: string; fetchedAt?: number; error?: string; nextAllowedAt?: number }
+type Entry = { id: string; name: string; rows?: Row[]; note?: string; fetchedAt?: number; error?: string; nextAllowedAt?: number }
 
 const ORDER = ["ollama-cloud", "openai", "claude-agent", "google"]
 const READ_MS = 5_000
@@ -38,14 +38,24 @@ const status = (e: Entry) => {
   return parts.filter(Boolean).join(" · ")
 }
 
-function Panel() {
+function Panel(props: { sessionID?: string }) {
   const context = usePlugin()
   const load = () => {
     const { providers } = readCache() // one read per tick, not one per provider
-    return ORDER.map((id) => providers[id]).filter(Boolean) as Entry[]
+    // Each Claude account has its own entry, "claude-agent@<name>", in place of the single Claude entry.
+    const ids = ORDER.flatMap((id) =>
+      id === "claude-agent" ? Object.keys(providers).filter((key) => key === id || key.startsWith(`${id}@`)).sort() : [id],
+    )
+    return ids.filter((id) => providers[id]).map((id) => ({ ...providers[id], id })) as Entry[]
   }
+  // The Claude account this chat is on, so its entry can be marked.
+  const account = () => (props.sessionID ? readState().sessions[props.sessionID]?.account : undefined)
   const [data, setData] = createSignal<Entry[]>(load())
-  const timer = setInterval(() => setData(load()), READ_MS)
+  const [current, setCurrent] = createSignal<string | undefined>(account())
+  const timer = setInterval(() => {
+    setData(load())
+    setCurrent(account())
+  }, READ_MS)
   onCleanup(() => clearInterval(timer))
 
   // Only `text.base` is documented; other tokens fall back to it when a theme lacks them.
@@ -60,6 +70,7 @@ function Panel() {
         {(e) => (
           <box flexDirection="column">
             <text fg={token("muted")}>
+              {e.id === `claude-agent@${current()}` ? "▸ " : ""}
               {e.name}
               {status(e) ? ` · ${status(e)}` : ""}
             </text>
@@ -82,6 +93,24 @@ function Panel() {
 export default Plugin.define({
   id: "local.usage-panel",
   setup(context) {
-    return context.ui.slot({ append: "sidebar.content", render: () => <Panel /> })
+    const removeSlot = context.ui.slot({
+      append: "sidebar.content",
+      render: (input: { sessionID?: string }) => <Panel sessionID={input.sessionID} />,
+    })
+    // The server part reports account changes (a chat moved to another account, a sign-in finished) as notices in
+    // the shared state file. Only ones written after this TUI started are shown.
+    const started = Date.now()
+    const shown = new Set<string>()
+    const notices = setInterval(() => {
+      for (const notice of readState().notices) {
+        if (notice.at < started || shown.has(notice.id)) continue
+        shown.add(notice.id)
+        context.ui.toast.show({ title: "Claude accounts", message: notice.text, variant: notice.variant, duration: 12_000 })
+      }
+    }, READ_MS)
+    return () => {
+      clearInterval(notices)
+      removeSlot()
+    }
   },
 })

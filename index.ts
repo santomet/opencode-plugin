@@ -1,4 +1,6 @@
 import { Plugin } from "@opencode/plugin"
+import { listAccounts } from "./accounts.mjs"
+import { setupClaude } from "./claude.ts"
 import { credentialsFor } from "./creds.mjs"
 import { acquirePoller, constrained, describe } from "./poller.mjs"
 
@@ -8,13 +10,16 @@ const GUIDANCE =
   "and seat, which limit the models you may use. Avoid any provider at or above 80%. Do not poll it repeatedly. " +
   "Load the MultimodelCooperation skill for the playbook on which model to delegate to."
 
+const ACCOUNTS =
+  " claude-agent has several accounts: a plain model id such as claude-agent/opus runs on the account with the most " +
+  "headroom, so add @<account> to a model id only when the user names an account."
+
 export default Plugin.define({
   id: "local.usage-panel",
   async setup(ctx) {
-    const { poller, release } = acquirePoller({
-      credentials: (id: string) => credentialsFor(ctx, id),
-      log: (msg: string) => console.log(`[usage-panel] ${msg}`),
-    })
+    const log = (msg: string) => console.log(`[usage-panel] ${msg}`)
+    const { poller, release } = acquirePoller({ credentials: (id: string) => credentialsFor(ctx, id), log })
+    const claude = await setupClaude(ctx, log)
 
     // Turn start/end drive refreshes; any other activity keeps slow background polling alive (it pauses after an hour).
     const abort = new AbortController()
@@ -22,8 +27,10 @@ export default Plugin.define({
       try {
         for await (const event of ctx.event.subscribe({ signal: abort.signal })) {
           const sessionID = (event as any).data?.sessionID
-          if (event.type === "session.execution.started" && sessionID) poller.turnStarted(sessionID)
-          else if (
+          if (event.type === "session.execution.started" && sessionID) {
+            poller.turnStarted(sessionID)
+            claude.activity()
+          } else if (
             sessionID &&
             (event.type === "session.execution.succeeded" ||
               event.type === "session.execution.failed" ||
@@ -66,14 +73,16 @@ export default Plugin.define({
     const hook = await ctx.session.hook("context", (event) => {
       poller.touch()
       const hot = constrained(80)
+      const guidance = listAccounts().length > 1 ? GUIDANCE + ACCOUNTS : GUIDANCE
       event.system.push({
         type: "text",
-        text: hot.length ? `${GUIDANCE}\nCurrently constrained: ${hot.join("; ")}.` : GUIDANCE,
+        text: guidance + (hot.length ? `\nCurrently constrained: ${hot.join("; ")}.` : ""),
       })
     })
 
     return () => {
       release()
+      claude.dispose()
       abort.abort()
       void tool.dispose()
       void hook.dispose()

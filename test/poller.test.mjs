@@ -7,6 +7,7 @@ import { after, test } from "node:test"
 // store.mjs resolves the cache path at import time, so point it at a scratch directory before importing.
 const scratch = mkdtempSync(join(tmpdir(), "opencode-plugin-test-"))
 process.env.XDG_CACHE_HOME = scratch
+process.env.HOME = scratch // no Claude accounts (accounts.mjs looks for them in the home directory)
 after(() => rmSync(scratch, { recursive: true, force: true }))
 
 const { CACHE_PATH, readCache, writeCache } = await import("../store.mjs")

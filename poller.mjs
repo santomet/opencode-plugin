@@ -11,7 +11,8 @@
 //   - 429s honour Retry-After and back off exponentially; backoff is persisted so restarts do not retry early.
 //   - On any failure the last good numbers are kept (marked stale) instead of being dropped.
 
-import { readCache, tryLock, writeCache } from "./store.mjs"
+import { listAccounts } from "./accounts.mjs"
+import { hasReset, readCache, readState, tryLock, writeCache } from "./store.mjs"
 import { fetchAntigravity, fetchClaude, fetchOllama, fetchOpenAI, UsageError } from "./usage.mjs"
 
 const MIN = 60_000
@@ -28,6 +29,30 @@ export const PROVIDERS = {
   openai: { name: "OpenAI", activeMs: 90_000, idleMs: 10 * MIN, fetch: fetchOpenAI },
   "claude-agent": { name: "Claude", activeMs: 3 * MIN, idleMs: 15 * MIN, fetch: fetchClaude },
   google: { name: "Google (Antigravity)", activeMs: 5 * MIN, idleMs: 15 * MIN, fetch: fetchAntigravity },
+}
+
+/**
+ * The providers to poll right now. Each Claude account (accounts.mjs) is polled on its own, as
+ * "claude-agent@<name>", in place of the single Claude entry. Without accounts this is `PROVIDERS`.
+ */
+export function providers() {
+  const accounts = listAccounts()
+  if (!accounts.length) return PROVIDERS
+  const out = {}
+  for (const [id, def] of Object.entries(PROVIDERS)) {
+    if (id !== "claude-agent") out[id] = def
+    else for (const a of accounts) out[`${id}@${a.name}`] = { ...def, name: `Claude · ${a.name}`, account: a.name }
+  }
+  return out
+}
+
+/** Drops cached entries of providers that are gone, such as a removed Claude account, so nothing shows them. */
+function forget(defs) {
+  const cache = readCache()
+  const stale = Object.keys(cache.providers).filter((id) => !defs[id])
+  if (!stale.length) return
+  for (const id of stale) delete cache.providers[id]
+  writeCache(cache)
 }
 
 function backoffMs(error, failures) {
@@ -53,8 +78,7 @@ export function createPoller({ credentials, log = () => {} }) {
     return running.size > 0
   }
 
-  async function fetchOne(id, minAgeMs) {
-    const def = PROVIDERS[id]
+  async function fetchOne(id, def, minAgeMs) {
     const now = Date.now()
     const due = (d) => !(now < (d.nextAllowedAt ?? 0)) && !(d.fetchedAt && now - d.fetchedAt < minAgeMs)
     let disk = readCache().providers[id] ?? {} // another process may have refreshed it
@@ -105,19 +129,24 @@ export function createPoller({ credentials, log = () => {} }) {
   /** Fetch one provider if (and only if) its data is old enough; concurrent callers share one request. */
   function refresh(id, { force = false, mode } = {}) {
     if (!inflight.has(id)) {
-      const def = PROVIDERS[id]
+      const def = providers()[id]
+      if (!def) return Promise.resolve(undefined) // an account that was removed a moment ago
       const gap = (mode ?? (isRunning() ? "active" : "idle")) === "active" ? def.activeMs : def.idleMs
       // Forcing may only shorten the gap: for providers whose active gap is already below the floor it changes nothing.
       const minAge = force ? Math.min(gap, FORCE_MIN_AGE_MS) : gap
       inflight.set(
         id,
-        fetchOne(id, minAge).finally(() => inflight.delete(id)),
+        fetchOne(id, def, minAge).finally(() => inflight.delete(id)),
       )
     }
     return inflight.get(id)
   }
 
-  const refreshAll = (opts) => Promise.all(Object.keys(PROVIDERS).map((id) => refresh(id, opts)))
+  const refreshAll = (opts) => {
+    const defs = providers()
+    forget(defs)
+    return Promise.all(Object.keys(defs).map((id) => refresh(id, opts)))
+  }
 
   return {
     /** Call on any user/session activity. Resumes polling if it was idle. */
@@ -198,44 +227,95 @@ const left = (iso, now) => {
   const h = Math.floor(m / 60)
   return h < 24 ? `${h}h` : `${Math.floor(h / 24)}d${h % 24}h`
 }
-// The cache can outlive a window (polling pauses when idle, failed fetches keep the last good rows). Once the
-// reset time has passed, the cached percentage belongs to the previous window and must not be shown as current.
-const hasReset = (row, now) => Date.parse(row.resetsAt) <= now
+
+const rowText = (r, now) =>
+  hasReset(r, now)
+    ? `${r.label} window has reset since the last check (was ${Math.round(r.used)}%)`
+    : `${r.label} ${Math.round(r.used)}% used${r.resetsAt && left(r.resetsAt, now) ? ` (resets in ${left(r.resetsAt, now)})` : ""}`
+
+function entryText(p, now) {
+  if (!p) return "no data yet"
+  const rows = (p.rows ?? []).map((r) => rowText(r, now)).join(", ")
+  const bits = [rows || p.note || "no usage data"]
+  if (rows && p.note) bits.push(p.note)
+  if (p.fetchedAt) bits.push(`checked ${ago(now - p.fetchedAt)}`)
+  if (p.error) bits.push(`stale: ${p.error}`)
+  return bits.join("; ")
+}
+
+const worstRow = (p, now) =>
+  (p?.rows ?? []).filter((r) => !hasReset(r, now)).reduce((a, r) => (r.used > (a?.used ?? -1) ? r : a), undefined)
+
+/**
+ * The Claude account with the most headroom, which is what a plain Claude model id ends up on. Accounts that are
+ * signed out, set aside after a limit error, or without usage data are left out.
+ * @param {[string, { account: string }][]} accounts provider id and definition of each account
+ */
+function leastUsed(accounts, cached, now) {
+  const { probes, limited } = readState()
+  let best
+  for (const [id, def] of accounts) {
+    const p = cached[id]
+    if (!p?.rows?.length || probes[def.account]?.signedIn === false || limited[def.account]?.until > now) continue
+    const worst = worstRow(p, now)
+    if (!best || (worst?.used ?? 0) < (best.worst?.used ?? 0)) best = { account: def.account, entry: p, worst }
+  }
+  return best
+}
+
+function describeAccounts(accounts, cached, now) {
+  const { probes, limited } = readState()
+  const best = leastUsed(accounts, cached, now)
+  // The MultimodelCooperation skill reads this line for "(\d+)% used" and "(standard|premium) seat".
+  const premium = accounts.some(([id]) => /premium seat/.test(cached[id]?.note ?? ""))
+  const head =
+    `- Claude (provider id "claude-agent"): ${accounts.length} accounts. A plain model id such as claude-agent/opus ` +
+    `runs on the account with the most headroom and moves on when that account runs out; ` +
+    `claude-agent/<model>@<account> stays on one account. ` +
+    (best
+      ? `Most headroom: account "${best.account}", ${best.entry.rows.map((r) => rowText(r, now)).join(", ")}`
+      : "No account has usage data yet") +
+    (premium ? "; premium seat available" : "")
+  const lines = accounts.map(([id, def]) => {
+    const probe = probes[def.account]
+    const models = Object.keys(probe?.families ?? {})
+    const bits = [entryText(cached[id], now)]
+    if (models.length) bits.unshift(`models ${models.join(", ")}`)
+    for (const [key, limit] of Object.entries(limited)) {
+      // Keys are the account, or "<account>/<family>" for a limit on one family.
+      if ((key === def.account || key.startsWith(`${def.account}/`)) && limit.until > now)
+        bits.push(`${limit.reason}, skipped by plain model ids for ${left(new Date(limit.until).toISOString(), now)}`)
+    }
+    return `  - account "${def.account}": ${bits.join("; ")}`
+  })
+  return [head, ...lines]
+}
 
 export function describe(now = Date.now()) {
-  const { providers } = readCache()
+  const { providers: cached } = readCache()
+  const defs = Object.entries(providers())
+  const accounts = defs.filter(([, def]) => def.account)
   const lines = []
-  for (const [id, def] of Object.entries(PROVIDERS)) {
-    const p = providers[id]
-    if (!p) {
-      lines.push(`- ${def.name} (provider id "${id}"): no data yet`)
-      continue
-    }
-    const rows = (p.rows ?? [])
-      .map((r) =>
-        hasReset(r, now)
-          ? `${r.label} window has reset since the last check (was ${Math.round(r.used)}%)`
-          : `${r.label} ${Math.round(r.used)}% used${r.resetsAt && left(r.resetsAt, now) ? ` (resets in ${left(r.resetsAt, now)})` : ""}`,
-      )
-      .join(", ")
-    const bits = [rows || p.note || "no usage data"]
-    if (rows && p.note) bits.push(p.note)
-    if (p.fetchedAt) bits.push(`checked ${ago(now - p.fetchedAt)}`)
-    if (p.error) bits.push(`stale: ${p.error}`)
-    lines.push(`- ${def.name} (provider id "${id}"): ${bits.join("; ")}`)
+  for (const [id, def] of defs) {
+    if (!def.account) lines.push(`- ${def.name} (provider id "${id}"): ${entryText(cached[id], now)}`)
+    else if (id === accounts[0][0]) lines.push(...describeAccounts(accounts, cached, now))
   }
   return lines.join("\n")
 }
 
 /** Providers at or above `threshold` percent on any window, for the system-prompt warning. */
 export function constrained(threshold = 80, now = Date.now()) {
-  const { providers } = readCache()
+  const { providers: cached } = readCache()
+  const defs = Object.entries(providers())
   const out = []
-  for (const [id, def] of Object.entries(PROVIDERS)) {
-    const worst = (providers[id]?.rows ?? [])
-      .filter((r) => !hasReset(r, now))
-      .reduce((a, r) => (r.used > (a?.used ?? -1) ? r : a), undefined)
+  for (const [id, def] of defs) {
+    if (def.account) continue
+    const worst = worstRow(cached[id], now)
     if (worst && worst.used >= threshold) out.push(`${def.name} (${id}) ${worst.label} at ${Math.round(worst.used)}%`)
   }
+  // Claude is only constrained when its best account is: a plain model id avoids the other accounts by itself.
+  const best = leastUsed(defs.filter(([, def]) => def.account), cached, now)
+  if (best?.worst?.used >= threshold)
+    out.push(`Claude (claude-agent) on every account, least used "${best.account}" ${best.worst.label} at ${Math.round(best.worst.used)}%`)
   return out
 }

@@ -22,12 +22,51 @@ export function readCache() {
 }
 
 export function writeCache(cache) {
+  writeJSON(CACHE_PATH, cache)
+}
+
+function writeJSON(path, value) {
   try {
-    mkdirSync(dirname(CACHE_PATH), { recursive: true })
-    const tmp = `${CACHE_PATH}.${process.pid}.tmp`
-    writeFileSync(tmp, JSON.stringify(cache), { mode: 0o600 })
-    renameSync(tmp, CACHE_PATH)
+    mkdirSync(dirname(path), { recursive: true })
+    const tmp = `${path}.${process.pid}.tmp`
+    writeFileSync(tmp, JSON.stringify(value), { mode: 0o600 })
+    renameSync(tmp, path)
   } catch {}
+}
+
+/**
+ * The cache can outlive a usage window: polling pauses when idle, and a failed fetch keeps the last good rows.
+ * A row whose reset time has passed describes the previous window and must not be treated as current usage.
+ */
+export const hasReset = (row, now) => Date.parse(row.resetsAt) <= now
+
+// Claude account state (accounts.mjs). The server plugin writes it; the sidebar reads the notices and sessions.
+export const STATE_PATH = join(dirname(CACHE_PATH), "claude.json")
+
+/**
+ * Shape: {
+ *   probes:   { [account]: { at, signedIn, families: { [family]: { modelID, name, efforts, context? } } } },
+ *   sessions: { [sessionID]: { account, at } },          which account a chat is on
+ *   limited:  { [account or "account/family"]: { until, reason } }, what the automatic choice must skip for now
+ *   notices:  [{ id, at, text, variant }]                shown as toasts by the sidebar
+ * }
+ */
+export function readState() {
+  let s
+  try {
+    s = JSON.parse(readFileSync(STATE_PATH, "utf8"))
+  } catch {}
+  const map = (v) => (v && typeof v === "object" && !Array.isArray(v) ? v : {})
+  return {
+    probes: map(s?.probes),
+    sessions: map(s?.sessions),
+    limited: map(s?.limited),
+    notices: Array.isArray(s?.notices) ? s.notices : [],
+  }
+}
+
+export function writeState(state) {
+  writeJSON(STATE_PATH, state)
 }
 
 /**

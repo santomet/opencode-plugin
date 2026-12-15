@@ -4,6 +4,7 @@ import { execFile } from "node:child_process"
 import { readFile } from "node:fs/promises"
 import { homedir } from "node:os"
 import { join } from "node:path"
+import { accountDir, readLogin, signedIn } from "./accounts.mjs"
 import { UsageError } from "./usage.mjs"
 
 const DATA = process.env.XDG_DATA_HOME || join(homedir(), ".local", "share")
@@ -96,12 +97,13 @@ async function openaiCredential(ctx) {
   return sharing ? { unavailable: OPENAI_NO_USAGE } : undefined
 }
 
-/** The "Claude Agent" integration signs in through Claude Code, so its token lives in ~/.claude. */
-async function claudeToken() {
-  let oauth
-  try {
-    oauth = JSON.parse(await readFile(join(homedir(), ".claude", ".credentials.json"), "utf8")).claudeAiOauth
-  } catch {}
+/**
+ * The "Claude Agent" integration signs in through Claude Code, so its token lives in a Claude Code config folder:
+ * ~/.claude, or ~/.claude-<account> for one of several accounts (accounts.mjs).
+ */
+function claudeToken(account) {
+  const oauth = readLogin(account ? accountDir(account) : join(homedir(), ".claude"))
+  if (account && !signedIn(oauth)) return { unavailable: `signed out, run /claude-login ${account}` }
   if (!oauth?.accessToken) return undefined
   if (oauth.expiresAt && oauth.expiresAt < Date.now())
     throw new UsageError("token expired (Claude Code refreshes it when used)", { kind: "expired" })
@@ -114,6 +116,7 @@ async function claudeToken() {
  */
 export async function credentialsFor(ctx, id) {
   if (id === "claude-agent") return claudeToken()
+  if (id.startsWith("claude-agent@")) return claudeToken(id.slice("claude-agent@".length))
   if (id === "google") {
     const connection = await ctx.integration.connection.active("google")
     if (!connection) return undefined
