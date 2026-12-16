@@ -14,7 +14,7 @@
 import { listAccounts } from "./accounts.mjs"
 import { agyUsed, fetchAgyUsage, listAgyAccounts } from "./agy.mjs"
 import { hasReset, readAgyState, readCache, readState, tryLock, writeCache } from "./store.mjs"
-import { fetchAntigravity, fetchClaude, fetchOllama, fetchOpenAI, UsageError } from "./usage.mjs"
+import { fetchClaude, fetchOllama, fetchOpenAI, UsageError } from "./usage.mjs"
 
 const MIN = 60_000
 export const IDLE_MS = 60 * MIN
@@ -29,7 +29,6 @@ export const PROVIDERS = {
   "ollama-cloud": { name: "Ollama Cloud", activeMs: 90_000, idleMs: 10 * MIN, fetch: fetchOllama },
   openai: { name: "OpenAI", activeMs: 90_000, idleMs: 10 * MIN, fetch: fetchOpenAI },
   "claude-agent": { name: "Claude", activeMs: 3 * MIN, idleMs: 15 * MIN, fetch: fetchClaude },
-  google: { name: "Google (Antigravity)", activeMs: 5 * MIN, idleMs: 15 * MIN, fetch: fetchAntigravity },
 }
 
 // agy usage only moves when agy runs, and asking starts agy for some ten seconds. So it is read rarely, and the

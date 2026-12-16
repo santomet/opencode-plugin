@@ -24,10 +24,10 @@ function retryAfter(res) {
   return Number.isFinite(d) ? Math.max(0, d - Date.now()) : undefined
 }
 
-async function getJSON(url, headers, options = {}) {
+async function getJSON(url, headers) {
   let res
   try {
-    res = await fetch(url, { ...options, headers, signal: AbortSignal.timeout(TIMEOUT_MS) })
+    res = await fetch(url, { headers, signal: AbortSignal.timeout(TIMEOUT_MS) })
   } catch (e) {
     throw new UsageError(e?.name === "TimeoutError" ? "timeout" : "network error")
   }
@@ -41,34 +41,6 @@ async function getJSON(url, headers, options = {}) {
 
 const clamp = (n) => Math.max(0, Math.min(100, n))
 const num = (v) => (typeof v === "number" && Number.isFinite(v) ? v : undefined)
-
-export async function fetchAntigravity({ access, project }) {
-  const catalog = await getJSON("https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels", {
-    Authorization: `Bearer ${access}`,
-    "Content-Type": "application/json",
-    "User-Agent": "antigravity/hub/2.24.0",
-  }, { method: "POST", body: JSON.stringify({ project }) })
-
-  // The backend also returns old aliases and internal completion models. Use the selectable inventory.
-  const ids = new Set([
-    ...(catalog.agentModelSorts ?? []).flatMap(s => (s.groups ?? []).flatMap(g => g.modelIds ?? [])),
-    ...Object.values(catalog.tieredModelIds ?? {}).flat(),
-  ])
-  const groups = new Map()
-  for (const id of ids) {
-    const model = catalog.models?.[id]
-    const quota = model?.quotaInfo
-    if (model?.disabled || !quota) continue
-    // The API omits the zero fraction on exhausted quotas, leaving only the reset time.
-    const fraction = quota.remainingFraction === undefined && quota.resetTime ? 0 : num(quota.remainingFraction)
-    if (fraction === undefined) continue
-    const label = /^gemini-/i.test(id) ? "Gemini" : /^claude-/i.test(id) ? "Claude" : /^gpt-oss-/i.test(id) ? "GPT-OSS" : id
-    const used = clamp((1 - fraction) * 100)
-    if (used > (groups.get(label)?.used ?? -1)) groups.set(label, { label, used, resetsAt: quota.resetTime })
-  }
-  if (!groups.size) throw new UsageError("no Antigravity model quota reported")
-  return { rows: [...groups.values()], note: "most used per family" }
-}
 
 /** @returns {Promise<{ rows: {label:string, used:number, resetsAt?:string}[], note?: string }>} */
 export async function fetchOllama({ key }) {

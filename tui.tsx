@@ -8,7 +8,7 @@ import { readAgyState, readCache, readState } from "./store.mjs"
 type Row = { label: string; used: number; resetsAt?: string }
 type Entry = { id: string; name: string; rows?: Row[]; note?: string; fetchedAt?: number; error?: string; nextAllowedAt?: number }
 
-const ORDER = ["ollama-cloud", "openai", "claude-agent", "google", "agy"]
+const ORDER = ["ollama-cloud", "openai", "claude-agent", "agy"]
 const PER_ACCOUNT = ["claude-agent", "agy"] // one entry per account, "<id>@<name>"
 const READ_MS = 5_000
 const NOTICE_MS = 1_000 // a form that the plugin opens is shown through a notice, so these are read more often

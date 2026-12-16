@@ -84,7 +84,7 @@ export default Plugin.define({
       editor.add({
         name: "usage",
         description:
-          "Show current subscription usage (percent used and time to reset) for Ollama Cloud, OpenAI, Claude, Google (Antigravity) and the agy accounts. " +
+          "Show current subscription usage (percent used and time to reset) for Ollama Cloud, OpenAI, Claude and the agy accounts. " +
           "Use it before delegating to subagents or choosing a model for large jobs, and prefer the provider with " +
           "the most headroom. Data is cached for several minutes to protect provider rate limits, so calling it " +
           "again soon returns the same numbers.",

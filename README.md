@@ -10,8 +10,8 @@ it, take ideas from it, but do not expect it to fit your setup or to stay stable
 
 ## Usage panel
 
-Shows how much of each subscription's rate limit is used (Ollama Cloud, OpenAI, Claude, Google Antigravity,
-and each `agy` account).
+Shows how much of each subscription's rate limit is used (Ollama Cloud, OpenAI, Claude, and each
+`agy` account).
 
 - **Sidebar** (`tui.tsx`): a bar per limit window with the time to reset.
 - **`usage` tool** (`index.ts`): lets a model check headroom before it delegates work.
@@ -152,7 +152,7 @@ Limits of this approach:
 | `creds.mjs` | Read-only credential lookup |
 | `store.mjs` | Cache and state files, cross-process lock |
 
-The OpenAI, Claude and Antigravity endpoints are undocumented and can change without notice.
+The OpenAI and Claude endpoints are undocumented and can change without notice.
 
 ## Install
 

@@ -126,17 +126,6 @@ export async function credentialsFor(ctx, id) {
   }
   if (id === "claude-agent") return claudeToken()
   if (id.startsWith("claude-agent@")) return claudeToken(id.slice("claude-agent@".length))
-  if (id === "google") {
-    const connection = await ctx.integration.connection.active("google")
-    if (!connection) return undefined
-    const c = await ctx.integration.connection.resolve(connection)
-    if (!c || c.methodID !== "antigravity") return { unavailable: "no active Antigravity sign-in" }
-    if (!c.access || (c.expires && c.expires <= Date.now()))
-      throw new UsageError("Antigravity sign-in needs refreshing", { kind: "expired" })
-    // The auth plugin packs refreshToken|projectId|managedProjectId; only the project goes in the request.
-    const [, project, managed] = (c.refresh ?? "").split("|")
-    return { access: c.access, project: managed || project || undefined }
-  }
   const c = await (id === "openai" ? openaiCredential(ctx) : opencodeCredential(ctx, id))
   if (!c) return undefined
   if (c.unavailable) return c
