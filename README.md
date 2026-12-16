@@ -80,8 +80,9 @@ unmodified CLI in another interface or calling it as a tool or subagent. The plu
 
 An account is a folder named `~/.agy-<name>`. Every folder with a login is found by itself.
 
-- **Sign in** with `/santometplugin agy login <name>`. A form offers Google's sign-in page and takes the code
-  the page ends with.
+- **Sign in** with `/santometplugin agy login <name>`. The browser opens Google's sign-in page, and a form takes
+  the code the page ends with. The form shows the address in case no browser opened. When `agy` asks for more
+  after the code, a form shows what it said and takes the answer.
 - **Chat** with a model of the provider "Antigravity CLI": `agy/gemini-4-hydrogen` ("Gemini 4 Hydrogen · auto")
   picks the account, `agy/gemini-4-hydrogen@home` stays on one. Reasoning efforts are variants, such as
   `agy/gemini-4-hydrogen#high`.

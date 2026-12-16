@@ -32,6 +32,8 @@ const SUMMARY_CHARS = 20_000
 
 const LOGIN_TIMEOUT_MS = 10 * 60_000
 const LOGIN_URL_TIMEOUT_MS = 60_000 // agy can take ten seconds and more to start
+const LOGIN_QUIET_MS = 5_000 // agy saying more after an answer and then staying silent this long is asking again
+const LOGIN_SAID_CHARS = 1_000 // how much of what agy said a form shows
 const TITLE = "agy accounts" // of the toasts
 
 const DESCRIPTION =
@@ -214,9 +216,21 @@ function said(messages: any): { role: string; text: string }[] {
 
 const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms))
 
+/** What agy printed, as a person reads it: without colours and without its log lines ("E1216 12:40:37.81 1 file.go:278] ..."). */
+const readable = (text: string) =>
+  text
+    .replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line && !/^[IWEF]\d{4} /.test(line))
+    .join("\n")
+
 /**
  * Runs `agy login --no-browser` for the account's folder. agy prints a sign-in address and waits for the code
- * that Google's page shows at the end. A form offers the address to open and takes the code.
+ * that Google's page shows at the end. The address is opened in the browser, and a form takes the code.
+ *
+ * agy can ask for more after the code, depending on the account. Whatever it says then is shown in a form of its
+ * own that takes the answer, for as long as agy keeps asking.
  */
 export async function agyLogin(ctx: any, sessionID: string, name: string, log: (msg: string) => void, usageChanged: () => void) {
   if (!validName(name)) {
@@ -231,8 +245,13 @@ export async function agyLogin(ctx: any, sessionID: string, name: string, log: (
   const { command, args } = agyCommand(dir, ["login", "--no-browser"])
   const child = spawn(command, args, { stdio: ["pipe", "pipe", "pipe"] })
   let output = ""
-  child.stdout.on("data", (chunk) => (output += chunk))
-  child.stderr.on("data", (chunk) => (output += chunk))
+  let heard = Date.now() // when agy last said something
+  const hear = (chunk: unknown) => {
+    output += chunk
+    heard = Date.now()
+  }
+  child.stdout.on("data", hear)
+  child.stderr.on("data", hear)
   child.stdin.on("error", () => {})
   let exited = false
   let startError: Error | undefined
@@ -244,6 +263,7 @@ export async function agyLogin(ctx: any, sessionID: string, name: string, log: (
 
   const deadline = Date.now() + LOGIN_TIMEOUT_MS
   let formID: string | undefined
+  let answered = 0 // how much of `output` agy had said when it was last given an answer
   try {
     // The address counts once the whitespace after it has arrived: before that it may be half of it.
     const url = () => /(https:\/\/\S+)\s/.exec(output)?.[1]
@@ -253,12 +273,19 @@ export async function agyLogin(ctx: any, sessionID: string, name: string, log: (
     if (!exited && !url()) throw new Error(`Sign-in to agy account "${name}" did not start: agy printed no sign-in address.`)
 
     if (!exited) {
+      // As Claude Code does for its own sign-in. Where no browser can be opened, the form has the address.
+      spawn("xdg-open", [url()!], { stdio: "ignore", detached: true }).on("error", () => {}).unref()
+      // One field and no link field: a link field has to be ticked off before a form can be sent.
       const form = await openForm(ctx, sessionID, {
         title: `Sign in to agy account "${name}"`,
         fields: [
-          // A link field: the client opens the address in the browser, or copies it.
-          { key: "page", type: "external", url: url(), title: "Sign in", description: "Sign in with Google. The page ends by showing a code." },
-          { key: "code", type: "string", required: true, title: "Code", description: "Paste the code the sign-in page showed." },
+          {
+            key: "answer",
+            type: "string",
+            required: true,
+            title: "Code from the sign-in page",
+            description: `Sign in with Google in the browser window that opened. The page ends by showing a code. If no window opened, open this address: ${url()}`,
+          },
         ],
       })
       formID = form.id
@@ -266,16 +293,29 @@ export async function agyLogin(ctx: any, sessionID: string, name: string, log: (
 
     while (!exited && Date.now() < deadline) {
       await sleep(1000)
-      if (!formID) continue
-      const detail = await ctx.session.form.get({ sessionID, formID })
-      if (detail.state?.status === "cancelled") throw new Error(`Sign-in to agy account "${name}" was cancelled.`)
-      if (detail.state?.status !== "answered") continue
-      child.stdin.write(String(detail.state.answer?.code ?? "").trim() + "\n")
-      formID = undefined
+      if (formID) {
+        const detail = await ctx.session.form.get({ sessionID, formID })
+        if (detail.state?.status === "cancelled") throw new Error(`Sign-in to agy account "${name}" was cancelled.`)
+        if (detail.state?.status !== "answered") continue
+        formID = undefined
+        answered = output.length
+        heard = Date.now()
+        child.stdin.write(String(detail.state.answer?.answer ?? "").trim() + "\n")
+        continue
+      }
+      // agy has its answer and ends by itself when that was all. Saying more and then waiting is its next question.
+      const said = readable(output.slice(answered))
+      if (!said || Date.now() - heard < LOGIN_QUIET_MS) continue
+      const form = await openForm(ctx, sessionID, {
+        title: `agy asks, for account "${name}"`,
+        fields: [{ key: "answer", type: "string", title: "Answer", description: said.slice(-LOGIN_SAID_CHARS) }],
+      })
+      formID = form.id
     }
     if (loginWritten(dir) <= before) {
       // agy's own reason, such as: Error: token exchange failed: oauth2: "invalid_grant" "Malformed auth code."
-      const reason = /^Error:\s*(.+)$/m.exec(output)?.[1]
+      // Without one, the last of what it said after its last answer, so that a sign-in never fails in silence.
+      const reason = /^Error:\s*(.+)$/m.exec(output)?.[1] ?? readable(output.slice(answered)).split("\n").slice(-3).join(" ").slice(-LOGIN_SAID_CHARS)
       throw new Error(`Sign-in to agy account "${name}" did not finish${reason ? `: ${reason}` : "."}`)
     }
   } catch (e) {
