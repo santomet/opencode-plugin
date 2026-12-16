@@ -244,18 +244,23 @@ export async function agyLogin(ctx: any, sessionID: string, name: string, log: (
 
   const { command, args } = agyCommand(dir, ["login", "--no-browser"])
   const child = spawn(command, args, { stdio: ["pipe", "pipe", "pipe"] })
+  // As text streams: a character that is split over two chunks must not be decoded in halves.
+  child.stdout.setEncoding("utf8")
+  child.stderr.setEncoding("utf8")
   let output = ""
-  let heard = Date.now() // when agy last said something
-  const hear = (chunk: unknown) => {
+  let heard = Date.now() // when agy last said something a person reads
+  const hear = (chunk: string) => {
     output += chunk
-    heard = Date.now()
+    // Its log lines do not count, or a steady flow of them would keep a question from being noticed.
+    if (readable(chunk)) heard = Date.now()
   }
   child.stdout.on("data", hear)
   child.stderr.on("data", hear)
   child.stdin.on("error", () => {})
   let exited = false
   let startError: Error | undefined
-  child.on("exit", () => (exited = true))
+  // "close" and not "exit": by then all that agy said has arrived, its last words included.
+  child.on("close", () => (exited = true))
   child.on("error", (e) => {
     startError = e
     exited = true
@@ -263,7 +268,11 @@ export async function agyLogin(ctx: any, sessionID: string, name: string, log: (
 
   const deadline = Date.now() + LOGIN_TIMEOUT_MS
   let formID: string | undefined
-  let answered = 0 // how much of `output` agy had said when it was last given an answer
+  let answered = 0 // how much of `output` agy's last answer was an answer to
+  // Of a form with a question of agy's: what it shows, and how much of `output` that is.
+  let shown: { text: string; end: number } | undefined
+  const said = () => readable(output.slice(answered))
+  const quiet = () => Date.now() - heard >= LOGIN_QUIET_MS
   try {
     // The address counts once the whitespace after it has arrived: before that it may be half of it.
     const url = () => /(https:\/\/\S+)\s/.exec(output)?.[1]
@@ -294,28 +303,50 @@ export async function agyLogin(ctx: any, sessionID: string, name: string, log: (
     while (!exited && Date.now() < deadline) {
       await sleep(1000)
       if (formID) {
-        const detail = await ctx.session.form.get({ sessionID, formID })
-        if (detail.state?.status === "cancelled") throw new Error(`Sign-in to agy account "${name}" was cancelled.`)
-        if (detail.state?.status !== "answered") continue
-        formID = undefined
-        answered = output.length
-        heard = Date.now()
-        child.stdin.write(String(detail.state.answer?.answer ?? "").trim() + "\n")
-        continue
+        let state = (await ctx.session.form.get({ sessionID, formID })).state
+        if (state?.status === "pending" && shown && quiet() && said() !== shown.text) {
+          // agy went on after it was taken to be asking, so the form is out of date. The next one shows what agy
+          // says now.
+          await closeForm(ctx, sessionID, formID, "agy said more")
+          state = (await ctx.session.form.get({ sessionID, formID })).state // an answer given in that moment counts
+          if (state?.status !== "answered") formID = undefined
+        } else if (state?.status === "cancelled") {
+          formID = undefined // nothing is left to withdraw
+          throw new Error(`Sign-in to agy account "${name}" was cancelled.`)
+        }
+        if (formID) {
+          if (state?.status !== "answered") continue
+          formID = undefined
+          // Up to what the form showed: what agy said after that has no answer yet, and is shown with its next
+          // question. Before the code, all that agy says is its request for the code.
+          answered = shown?.end ?? output.length
+          shown = undefined
+          heard = Date.now()
+          child.stdin.write(String(state.answer?.answer ?? "").trim() + "\n")
+          continue
+        }
       }
       // agy has its answer and ends by itself when that was all. Saying more and then waiting is its next question.
-      const said = readable(output.slice(answered))
-      if (!said || Date.now() - heard < LOGIN_QUIET_MS) continue
+      const text = said()
+      if (!text || !quiet()) continue
+      shown = { text, end: output.length }
       const form = await openForm(ctx, sessionID, {
         title: `agy asks, for account "${name}"`,
-        fields: [{ key: "answer", type: "string", title: "Answer", description: said.slice(-LOGIN_SAID_CHARS) }],
+        fields: [{ key: "answer", type: "string", title: "Answer", description: text.slice(-LOGIN_SAID_CHARS) }],
       })
       formID = form.id
     }
     if (loginWritten(dir) <= before) {
-      // agy's own reason, such as: Error: token exchange failed: oauth2: "invalid_grant" "Malformed auth code."
-      // Without one, the last of what it said after its last answer, so that a sign-in never fails in silence.
-      const reason = /^Error:\s*(.+)$/m.exec(output)?.[1] ?? readable(output.slice(answered)).split("\n").slice(-3).join(" ").slice(-LOGIN_SAID_CHARS)
+      // Without a reason of agy's own, the last of what it said after its last answer, so that a sign-in never
+      // fails in silence.
+      const last = said().split("\n").slice(-3).join(" ").slice(-LOGIN_SAID_CHARS)
+      // The time limit. What agy said last is its question then, and no reason.
+      if (!exited) {
+        const why = formID ? "the form was not answered" : last ? `agy last said: ${last}` : "agy said nothing more"
+        throw new Error(`Sign-in to agy account "${name}" timed out: ${why}.`)
+      }
+      // agy's own reason, the last it gave, such as: Error: token exchange failed: oauth2: "invalid_grant" "Malformed auth code."
+      const reason = [...readable(output).matchAll(/^Error:\s*(.+)$/gm)].at(-1)?.[1] ?? last
       throw new Error(`Sign-in to agy account "${name}" did not finish${reason ? `: ${reason}` : "."}`)
     }
   } catch (e) {
